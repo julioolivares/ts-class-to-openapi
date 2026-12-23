@@ -30,6 +30,9 @@ interface DecoratorInfo {
   arguments: readonly ts.Node[]
 }
 
+/** What `plainToInstance` accepts, or what `instanceToPlain` returns. */
+type Direction = 'input' | 'output'
+
 /**
  * Information about a class property including its type and decorators.
  * @interface PropertyInfo
@@ -37,8 +40,9 @@ interface DecoratorInfo {
 interface PropertyInfo {
   /** The name of the property */
   name: string
-  /** What declares it: a property, or a parameter of the constructor */
-  declaration: ts.PropertyDeclaration | ts.ParameterDeclaration
+  /** What declares it: a property, a parameter of the constructor or a getter */
+  declaration:
+    ts.PropertyDeclaration | ts.ParameterDeclaration | ts.GetAccessorDeclaration
   /** The class that declares it, which may be a parent of the one described */
   owner: ts.ClassDeclaration
   /** Meaning of the type parameters of that class, by name */
@@ -47,12 +51,27 @@ interface PropertyInfo {
   decorators: DecoratorInfo[]
   /** Whether the property is optional (has ? operator) */
   isOptional: boolean
+  /** Whether it is private or protected, so only its decorators count */
+  isHidden: boolean
   jsComment?: string | undefined
 }
 
 /**
- * Configuration options of `transform`. Except for `sourceOptions`, only the
- * ones given in the first call are used.
+ * A property that is part of a schema, with the decorators that apply to it.
+ * @interface SchemaProperty
+ */
+interface SchemaProperty extends PropertyInfo {
+  /** Its name in the schema, which `@Expose()` may change */
+  key: string
+  /** Whether it is always there, unless it is optional */
+  canBeRequired: boolean
+  /** Whether the rules come from more than one parent, so all of them apply */
+  hasSeveralParents: boolean
+}
+
+/**
+ * Configuration options of `transform`. `direction` and `sourceOptions` belong
+ * to each call. Of the rest, only the ones given in the first call are used.
  * @interface TransformerOptions
  */
 interface TransformerOptions {
@@ -67,6 +86,14 @@ interface TransformerOptions {
    * demand and then keeps running. The schemas already created are kept.
    */
   autoCleanup?: boolean
+
+  /**
+   * Which side of class-transformer the schema describes, in this class and in
+   * the ones inside it: what `plainToInstance` accepts (`'input'`) or what
+   * `instanceToPlain` returns (`'output'`). Without it, only the `@Expose()` and
+   * `@Exclude()` without `toClassOnly` or `toPlainOnly` apply.
+   */
+  direction?: 'input' | 'output'
 
   /** Options related to the source of the class being transformed */
   sourceOptions?:
@@ -92,6 +119,8 @@ export {
   type SchemaType,
   type Property,
   type DecoratorInfo,
+  type Direction,
   type PropertyInfo,
+  type SchemaProperty,
   type TransformerOptions,
 }

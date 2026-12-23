@@ -10,6 +10,7 @@ import {
 } from './schemas.js'
 import type { Schema } from './schemas.js'
 import { constants } from './transformer.fixtures.js'
+import type { Direction } from './types.js'
 
 /** Types whose name and meaning are fixed, so the checker is not needed. */
 export const KEYWORD_TYPE_NAMES: ReadonlyMap<ts.SyntaxKind, string> = new Map([
@@ -106,6 +107,8 @@ export interface TypeScope {
   readonly objects: ts.ObjectType[]
   /** The type aliases that contain this type. */
   readonly aliases: ts.Symbol[]
+  /** The same one for every class inside the schema. */
+  readonly direction: Direction | undefined
   /** Shared by the whole schema. */
   readonly expanded: { count: number }
 }

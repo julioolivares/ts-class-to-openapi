@@ -1,5 +1,7 @@
 import * as ts from './compiler/index.js'
 import { ConstantReader, isNothing } from './constant-reader.js'
+import { PropertyRules } from './property-rules.js'
+import type { Decorated } from './property-rules.js'
 import {
   createReference,
   getElementSchemas,
@@ -17,10 +19,16 @@ import {
   TypeSchemas,
 } from './type-schemas.js'
 import type { TypeArgument, TypeArguments, TypeScope } from './type-schemas.js'
-import type { DecoratorInfo, PropertyInfo, SchemaType } from './types.js'
+import type {
+  DecoratorInfo,
+  Direction,
+  PropertyInfo,
+  SchemaProperty,
+  SchemaType,
+} from './types.js'
 import { constants } from './transformer.fixtures.js'
 
-const { validatorDecorators } = constants
+const { validatorDecorators, transformerDecorators } = constants
 
 /** What a value is according to a decorator, whatever its type is. */
 const TYPES_BY_DECORATOR: ReadonlyMap<
@@ -79,11 +87,19 @@ export class SchemaBuilder {
 
   private readonly constants: ConstantReader
 
+  private readonly rules: PropertyRules
+
   private readonly prefetchedFiles = new Set<ts.SourceFile>()
 
   private readonly classProperties = new Map<
     ts.ClassDeclaration,
     readonly PropertyInfo[]
+  >()
+
+  /** What `PropertyRules` selects in each direction, without type arguments. */
+  private readonly selections = new Map<
+    Direction | undefined,
+    Map<ts.ClassDeclaration, readonly SchemaProperty[]>
   >()
 
   /** Decorators whose arguments could not be read, to say it only once. */
@@ -95,11 +111,18 @@ export class SchemaBuilder {
     this.checker = checker
     this.sources = sources
     this.constants = new ConstantReader(checker)
+    this.rules = new PropertyRules(this.constants, (place, ...args) =>
+      this.warnUnreadableOptions(place, ...args)
+    )
     this.types = new TypeSchemas(checker, sources, (...args) =>
       this.getSchemaFromClass(...args)
     )
   }
 
+  /**
+   * Everything that a class and its parents declare, from the farthest one, also
+   * what is not part of the schema on its own but has decorators that count.
+   */
   private getPropertiesByClassDeclaration(
     classNode: ts.ClassDeclaration,
     visitedDeclarations: Set<ts.ClassDeclaration> = new Set<ts.ClassDeclaration>(),
@@ -212,17 +235,39 @@ export class SchemaBuilder {
   ): PropertyInfo[] {
     this.prefetchTypes(parentClassNode)
 
-    return members.flatMap(getDeclaredProperties).map(declaration => ({
+    return members.flatMap(getAllMembers).map(declaration => ({
       name: declaration.name.text,
       declaration,
       typeArguments: genericTypeMap,
       owner: parentClassNode,
-      decorators: this.extractDecorators(declaration),
+      decorators: this.extractMemberDecorators(declaration, members),
       isOptional: ts.isParameterDeclaration(declaration)
         ? !!declaration.questionToken
         : declaration.postfixToken?.kind === ts.SyntaxKind.QuestionToken,
+      isHidden: ts.isHidden(declaration.modifiers),
       jsComment: ts.getJsDocText(declaration),
     }))
+  }
+
+  /** The decorators of an accessor may be written in the other one. */
+  private extractMemberDecorators(
+    declaration: DeclaredMember,
+    members: ts.NodeArray<ts.ClassElement>
+  ): DecoratorInfo[] {
+    const decorators = this.extractDecorators(declaration)
+    if (!ts.isGetAccessorDeclaration(declaration)) return decorators
+
+    const setter = members
+      .filter(ts.isSetAccessorDeclaration)
+      .find(
+        ({ name, modifiers }) =>
+          hasName(name) &&
+          name.text === declaration.name.text &&
+          !isStatic(modifiers)
+      )
+    return setter
+      ? [...decorators, ...this.extractDecorators(setter)]
+      : decorators
   }
 
   /**
@@ -243,12 +288,20 @@ export class SchemaBuilder {
     }
 
     const declarations = [...classes].flatMap(({ members }) =>
-      members.flatMap(getDeclaredProperties)
+      members.flatMap(getAllMembers).flatMap(node => {
+        const decorators = this.extractMemberDecorators(node, members)
+        const isDescribed =
+          !ts.isGetAccessorDeclaration(node) ||
+          decorators.some(({ name }) => name === transformerDecorators.Expose)
+        return isDescribed && !ts.isHidden(node.modifiers)
+          ? { node, decorators }
+          : []
+      })
     )
     this.types.prefetch(
-      declarations.map(node => ({ node, type: node.type })),
+      declarations.map(({ node }) => ({ node, type: node.type })),
       declarations
-        .flatMap(declaration => this.extractDecorators(declaration))
+        .flatMap(({ decorators }) => decorators)
         .flatMap(getArgumentsWithType)
     )
   }
@@ -409,7 +462,7 @@ export class SchemaBuilder {
 
   private extractDecorators({
     modifiers,
-  }: ts.PropertyDeclaration | ts.ParameterDeclaration): DecoratorInfo[] {
+  }: Pick<ts.PropertyDeclaration, 'modifiers'>): DecoratorInfo[] {
     return (modifiers ?? []).flatMap(modifier => {
       if (!ts.isDecorator(modifier)) return []
       const { expression } = modifier
@@ -521,18 +574,57 @@ export class SchemaBuilder {
     return names
   }
 
-  /** Describes an object with the properties, the last ones with each name. */
+  /**
+   * The properties of a class that are part of its schema. A class may be inside
+   * many others, and without type arguments it always has the same ones.
+   */
+  private selectProperties(
+    classNode: ts.ClassDeclaration,
+    typeArguments: TypeArguments,
+    direction: Direction | undefined
+  ): readonly SchemaProperty[] {
+    const select = (): readonly SchemaProperty[] =>
+      this.rules.select(
+        { owner: classNode, decorators: this.extractDecorators(classNode) },
+        this.getPropertiesByClassDeclaration(
+          classNode,
+          undefined,
+          typeArguments
+        ),
+        direction
+      )
+    if (typeArguments.size > 0) return select()
+
+    let selections = this.selections.get(direction)
+    if (!selections) {
+      selections = new Map()
+      this.selections.set(direction, selections)
+    }
+    let properties = selections.get(classNode)
+    if (!properties) {
+      properties = select()
+      selections.set(classNode, properties)
+    }
+    return properties
+  }
+
+  /** Describes an object with the properties of a class. */
   private getSchemaFromProperties(
-    properties: readonly PropertyInfo[],
+    classNode: ts.ClassDeclaration,
+    typeArguments: TypeArguments | undefined,
+    direction: Direction | undefined,
     createScope: (property: PropertyInfo) => TypeScope
   ): Schema {
-    // A property that a subclass declares again replaces the one of its parent
-    const distinct = new Map(properties.map(item => [item.name, item]))
+    const properties = this.selectProperties(
+      classNode,
+      typeArguments ?? NO_TYPE_ARGUMENTS,
+      direction
+    )
     const schema: Record<string, Schema> = {}
     const required: string[] = []
 
-    for (const [name, property] of distinct) {
-      const { declaration, jsComment } = property
+    for (const property of properties) {
+      const { key, declaration, jsComment } = property
       const propertySchema = this.types.describe(
         {
           node: declaration,
@@ -542,9 +634,10 @@ export class SchemaBuilder {
         createScope(property)
       )
       propertySchema.description = jsComment
-      schema[name] = propertySchema
+      schema[key] = propertySchema
 
-      if (!this.applyDecorators(property, propertySchema)) required.push(name)
+      const isOptional = this.applyDecorators(property, propertySchema)
+      if (!isOptional && property.canBeRequired) required.push(key)
     }
 
     return {
@@ -566,11 +659,9 @@ export class SchemaBuilder {
 
     classes.add(declaration)
     const schema = this.getSchemaFromProperties(
-      this.getPropertiesByClassDeclaration(
-        declaration,
-        undefined,
-        typeArguments
-      ),
+      declaration,
+      typeArguments,
+      scope.direction,
       ({ owner, typeArguments }) => ({
         ...scope,
         typeArguments,
@@ -685,7 +776,7 @@ export class SchemaBuilder {
    * are written.
    * @returns Whether the property is optional.
    */
-  private applyDecorators(property: PropertyInfo, schema: Schema): boolean {
+  private applyDecorators(property: SchemaProperty, schema: Schema): boolean {
     let { isOptional } = property
 
     for (const decorator of property.decorators) {
@@ -700,7 +791,7 @@ export class SchemaBuilder {
           setType(schema, validatorDecorators.IsArray.type)
           break
         case validatorDecorators.ArrayNotEmpty.name:
-          schema.minItems = 1
+          setLimits(property, schema, { minItems: 1 })
           isOptional = false
           break
         default:
@@ -715,7 +806,7 @@ export class SchemaBuilder {
 
   /** Decorators that say what a value is. In an array, they mean its items. */
   private applyTypeDecorator(
-    property: PropertyInfo,
+    property: SchemaProperty,
     decorator: DecoratorInfo,
     schema: Schema
   ): void {
@@ -726,6 +817,15 @@ export class SchemaBuilder {
 
     const required = TYPES_BY_DECORATOR.get(decorator.name)
     if (required) {
+      // Another parent already asks for something stricter
+      const { IsInt, IsNumber } = validatorDecorators
+      if (
+        property.hasSeveralParents &&
+        decorator.name === IsNumber.name &&
+        property.decorators.some(({ name }) => name === IsInt.name)
+      ) {
+        return
+      }
       targets().forEach(target =>
         setType(target, required.type, required.format)
       )
@@ -742,11 +842,7 @@ export class SchemaBuilder {
         break
       }
       case validatorDecorators.IsEnum.name: {
-        const [argument] = decorator.arguments
-        if (!argument) break
-        const values = ts.isArrayLiteralExpression(argument)
-          ? this.readList(property, decorator, 'enum')
-          : this.getEnumDecoratorValues(argument)
+        const values = this.getAllowedValues(property, decorator)
         if (!values?.length) break
         // The values of an enum type were already there. The position of a key
         // is part of what the clients receive.
@@ -756,7 +852,7 @@ export class SchemaBuilder {
         break
       }
       case validatorDecorators.IsIn.name: {
-        const values = this.readList(property, decorator, 'enum')
+        const values = this.getAllowedValues(property, decorator)
         if (values?.length) {
           targets().forEach(target => setValues(target, values))
         }
@@ -765,16 +861,56 @@ export class SchemaBuilder {
       case validatorDecorators.IsNotIn.name: {
         const values = this.readList(property, decorator, 'not')
         if (values?.length) {
-          targets().forEach(target => (target.not = { enum: [...values] }))
+          for (const target of targets()) {
+            const others = property.hasSeveralParents && target.not?.enum
+            target.not = {
+              enum: others ? [...new Set([...others, ...values])] : [...values],
+            }
+          }
         }
         break
       }
     }
   }
 
+  /**
+   * The values that `@IsIn()` or `@IsEnum()` allows. If the property has the
+   * rules of several parents, only the ones that all of them allow.
+   */
+  private getAllowedValues(
+    property: SchemaProperty,
+    decorator: DecoratorInfo
+  ): LiteralValue[] | undefined {
+    const values = this.readAllowedValues(property, decorator)
+    if (!values || !property.hasSeveralParents) return values
+
+    const lists = property.decorators
+      .filter(other => other !== decorator && hasAllowedValues(other))
+      .flatMap(other => {
+        const list = this.readAllowedValues(property, other)
+        return list?.length ? [new Set(list)] : []
+      })
+    const common = values.filter(value => lists.every(list => list.has(value)))
+    // Rules that contradict each other accept nothing, and an empty `enum` is
+    // not valid for many tools
+    return common.length > 0 ? common : values
+  }
+
+  private readAllowedValues(
+    property: PropertyInfo,
+    decorator: DecoratorInfo
+  ): LiteralValue[] | undefined {
+    const [argument] = decorator.arguments
+    if (!argument) return undefined
+    return decorator.name === validatorDecorators.IsIn.name ||
+      ts.isArrayLiteralExpression(argument)
+      ? this.readList(property, decorator, 'enum')
+      : this.getEnumDecoratorValues(argument)
+  }
+
   /** Decorators that limit a value. They mean the items only with `each`. */
   private applyRuleDecorator(
-    property: PropertyInfo,
+    property: SchemaProperty,
     decorator: DecoratorInfo,
     schema: Schema
   ): void {
@@ -802,7 +938,7 @@ export class SchemaBuilder {
         // Every pattern has to match
         target.allOf = [...(target.allOf ?? []), { ...rules }]
       } else {
-        Object.assign(target, rules)
+        setLimits(property, target, rules)
       }
     }
   }
@@ -905,17 +1041,31 @@ export class SchemaBuilder {
     )
   }
 
+  private warnUnreadableOptions(
+    place: Decorated,
+    decorator: DecoratorInfo,
+    options: readonly string[]
+  ): void {
+    const names = options.map(option => `"${option}"`).join(', ')
+    this.warnOnce(
+      place,
+      decorator,
+      'has options that are not constants that can be read from the source, ' +
+        `so these are ignored: ${names}`
+    )
+  }
+
   private warnOnce(
-    { owner, name }: PropertyInfo,
+    { owner, name }: Decorated,
     decorator: DecoratorInfo,
     problem: string
   ): void {
     if (this.unreadable.has(decorator.node)) return
     this.unreadable.add(decorator.node)
     const className = owner.name?.text ?? 'default'
+    const place = name === undefined ? className : `${className}.${name}`
     console.warn(
-      `[ts-class-to-openapi] ${className}.${name}: @${decorator.name}() ` +
-        problem
+      `[ts-class-to-openapi] ${place}: @${decorator.name}() ` + problem
     )
   }
 
@@ -1044,12 +1194,16 @@ export class SchemaBuilder {
   /** Builds a new schema, which shares nothing with the ones built before. */
   public buildSchema(
     classNode: ts.ClassDeclaration,
-    typeArguments: TypeArguments
+    typeArguments: TypeArguments,
+    direction: Direction | undefined
   ): SchemaType {
     const expanded = { count: 0 }
     return this.getSchemaFromProperties(
-      this.getPropertiesByClassDeclaration(classNode, undefined, typeArguments),
+      classNode,
+      typeArguments,
+      direction,
       ({ owner, typeArguments }) => ({
+        direction,
         typeArguments,
         owner,
         building: classNode,
@@ -1062,9 +1216,46 @@ export class SchemaBuilder {
   }
 }
 
-type DeclaredProperty = (ts.PropertyDeclaration | ts.ParameterDeclaration) & {
-  readonly name: ts.Identifier | ts.StringLiteral
+const hasAllowedValues = ({ name }: DecoratorInfo): boolean =>
+  name === validatorDecorators.IsIn.name ||
+  name === validatorDecorators.IsEnum.name
+
+/** Sets the limits of a rule. The ones of several parents apply together. */
+function setLimits(
+  { hasSeveralParents }: SchemaProperty,
+  target: Schema,
+  limits: Schema
+): void {
+  Object.assign(
+    target,
+    hasSeveralParents ? getStrictest(target, limits) : limits
+  )
 }
+
+/** The limits of a target and the ones of a rule, if both of them apply. */
+const getStrictest = (target: Schema, rules: Schema): Schema =>
+  Object.fromEntries(
+    Object.entries(rules).map(([keyword, value]) => {
+      const other = target[keyword]
+      if (typeof value !== 'number' || typeof other !== 'number') {
+        return [keyword, value]
+      }
+      const isMaximum = keyword.startsWith('max')
+      return [keyword, Math[isMaximum ? 'min' : 'max'](value, other)]
+    })
+  )
+
+type Named<T> = T & { readonly name: ts.Identifier | ts.StringLiteral }
+
+type DeclaredProperty = Named<ts.PropertyDeclaration | ts.ParameterDeclaration>
+
+type DeclaredMember = DeclaredProperty | Named<ts.GetAccessorDeclaration>
+
+const hasName = (name: ts.Node): name is ts.Identifier | ts.StringLiteral =>
+  ts.isIdentifier(name) || ts.isStringLiteral(name)
+
+const isStatic = (modifiers: ts.NodeArray<ts.Node> | undefined): boolean =>
+  !!modifiers?.some(({ kind }) => kind === ts.SyntaxKind.StaticKeyword)
 
 /**
  * The properties that a member of a class declares. A constructor declares the
@@ -1080,15 +1271,18 @@ function getAllProperties(member: ts.ClassElement): DeclaredProperty[] {
     : ts.isPropertyDeclaration(member)
       ? [member]
       : []
-  return declarations.filter(
-    (declaration): declaration is DeclaredProperty =>
-      ts.isIdentifier(declaration.name) || ts.isStringLiteral(declaration.name)
+  return declarations.filter((declaration): declaration is DeclaredProperty =>
+    hasName(declaration.name)
   )
 }
 
-/** The same without the private and protected ones. */
-const getDeclaredProperties = (member: ts.ClassElement): DeclaredProperty[] =>
-  getAllProperties(member).filter(({ modifiers }) => !ts.isHidden(modifiers))
+/** The same with the getters, which only count with `@Expose()`. */
+const getAllMembers = (member: ts.ClassElement): DeclaredMember[] =>
+  ts.isGetAccessorDeclaration(member) &&
+  hasName(member.name) &&
+  !isStatic(member.modifiers)
+    ? [member as DeclaredMember]
+    : getAllProperties(member)
 
 const PARAMETER_PROPERTY_MODIFIERS: ReadonlySet<ts.SyntaxKind> = new Set([
   ts.SyntaxKind.PublicKeyword,

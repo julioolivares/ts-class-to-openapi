@@ -13,6 +13,7 @@ A robust and efficient library that automatically transforms TypeScript classes 
 - ✅ **Direct transformation** - Convert any TypeScript class without additional configuration
 - ✅ **Zero runtime dependencies** - No `reflect-metadata` or complex configurations required
 - ✅ **class-validator integration** - Enrich schemas using validation decorators
+- ✅ **class-transformer integration** - Describe what your API receives and what it returns with `@Expose()` and `@Exclude()`
 - ✅ **Automatic documentation generation** - Generate Swagger documentation from existing classes
 - ✅ **Native TypeScript support** - Full compatibility with enums, arrays, and nested objects
 
@@ -241,7 +242,12 @@ const schema = transform(ConcreteString)
 }
 ```
 
-A property that a subclass declares again replaces the one of the parent: its type, its decorators and whether it is required.
+A property that a subclass declares again has the type of the subclass, and its `?`. The decorators are the ones that class-validator applies:
+
+- The rules of the subclass, if it has any, replace all the ones of the parent. Without any, the ones of the parent stay. If several parents have their own, all of them apply.
+- `@IsOptional()` is not a rule. The one of the parent stays, unless the subclass has its own `@IsOptional()` or `@ValidateIf()`.
+
+The decorators are recognized by their name, so your own validators do not replace the rules of the parent in the schema.
 
 ### 4. Generic Classes
 
@@ -651,13 +657,16 @@ app.listen(3000, () => {
 
 ## 📖 API Reference
 
-### `transform(class)`
+### `transform(class, options?)`
 
 Transforms a class constructor function into an OpenAPI schema object.
 
 **Parameters:**
 
 - `class: Function` - The class constructor function to transform
+- `options.direction: 'input' | 'output'` - Which side of class-transformer to describe, see [class-transformer Decorators](#class-transformer-decorators). It belongs to each call: the same class can be transformed in both directions, and without it
+- `options.sourceOptions.filePath: string` - Part of the path of the file that declares the class, for classes with the same name. It also belongs to each call
+- `options.autoCleanup: boolean` - See [Compiler Process](#compiler-process). Only the first call uses it
 
 **Returns:**
 
@@ -685,7 +694,7 @@ console.log(result.schema) // OpenAPI schema object
 
 ## 🔒 Access Modifiers
 
-Properties with `private` or `protected` modifiers are automatically excluded from the generated schema. Only `public` properties (the default in TypeScript) are included:
+Properties with `private` or `protected` modifiers are automatically excluded from the generated schema, also with `@Expose()`. Only `public` properties (the default in TypeScript) are included:
 
 ```typescript
 import { transform } from 'ts-class-to-openapi'
@@ -881,6 +890,70 @@ class User {
 }
 ```
 
+### class-transformer Decorators
+
+`@Exclude()` and `@Expose()` change what an API receives and returns. Use `direction` to describe each side: `'input'` is what `plainToInstance` accepts, and `'output'` what `instanceToPlain` returns.
+
+```typescript
+import { transform } from 'ts-class-to-openapi'
+import { Exclude, Expose } from 'class-transformer'
+
+class User {
+  @Exclude({ toClassOnly: true }) // Returned but not received
+  id: number
+
+  @Exclude({ toPlainOnly: true }) // Received but not returned
+  password: string
+
+  @Expose({ name: 'full_name' }) // Renamed
+  fullName: string
+}
+
+const input = transform(User, { direction: 'input' })
+// properties and required: "password", "full_name"
+
+const output = transform(User, { direction: 'output' })
+// properties and required: "id", "full_name"
+
+// Both have the name "User", so each one needs its own name in the document
+const schemas = {
+  UserInput: input.schema,
+  UserOutput: output.schema,
+}
+```
+
+The direction also applies to the classes inside the class. Without it, the rules with `toClassOnly` or `toPlainOnly` are ignored: here the three properties would be in the schema.
+
+| Decorator                                      | `'input'`                    | `'output'`                   | Without `direction`          |
+| ---------------------------------------------- | ---------------------------- | ---------------------------- | ---------------------------- |
+| `@Exclude()`                                   | Removed                      | Removed                      | Removed                      |
+| `@Exclude({ toClassOnly: true })`              | Removed                      | —                            | —                            |
+| `@Exclude({ toPlainOnly: true })`              | —                            | Removed                      | —                            |
+| `@Exclude()` on the class                      | Only the exposed ones remain | Only the exposed ones remain | Only the exposed ones remain |
+| `@Expose({ name: 'full_name' })`               | Renamed                      | Renamed                      | Renamed                      |
+| `@Expose()` on a getter                        | —                            | Added, and required          | Added, and required          |
+| `@Expose()` with `groups`, `since`, or `until` | Never required               | Never required               | Never required               |
+
+`@Expose()` accepts `toClassOnly` and `toPlainOnly` as well. The result is the one of class-transformer 0.5 with its default options, and some cases may be a surprise:
+
+- `@Exclude()` and `@Expose()` on a property also apply when a subclass declares it again. On a class they only count for that class, and in both directions, even with `toClassOnly` or `toPlainOnly`.
+- If a property has several `@Expose()`, only the first one counts. Two of them cannot give it a name for each direction.
+- `@Expose({ name, toClassOnly: true })` also renames the property in the output.
+- `@Exclude()` does not remove a property from the input if `@Expose({ name })` renames it, because it only looks at the original name. The input also accepts a name that is only for the output, as in `@Exclude({ toClassOnly: true }) @Expose({ name, toPlainOnly: true })`: the schema shows it, but not as required.
+- If two properties have the same name in the output, the schema describes the one that class-transformer writes last. With parents, it may not be the last one in your code.
+- Do not give a property the name of another one in the input. If the other one has `groups`, `since` or `until`, which key is read depends on them: the schema shows the one that works without options, never as required. If a subclass moves the name of a parent to another property, class-transformer reads the first property from its old and its new name, and needs both: the schema shows the two.
+
+**Limits:**
+
+- These schemas are only true if the data really goes through class-transformer. In the output that means `instanceToPlain`, or `ClassSerializerInterceptor` in NestJS. If you return the object as it is, nothing is removed or renamed.
+- `groups`, `since` and `until` depend on the options of each request, which the library cannot know. The property stays in the schema, but it is never in `required`.
+- `@Transform()` and `@Type()` are not read. The type is always the one that the property declares.
+- The options have to be constants, like [the values of the other decorators](#values-of-the-decorators). The ones that cannot be read are ignored, with a warning in the console.
+- A getter is never part of the input, not even with a setter.
+- class-transformer does not support its decorators in the parameters of a constructor. If you have your own ones there, they apply to the property.
+
+Use these decorators, or a class for each case, instead of `Omit`, `Pick` and `Partial`. Those types do not exist when the code runs, so they do not remove anything from a response, and they are not supported here.
+
 ## 📊 Comparison: Pure TypeScript vs Enhanced Mode
 
 | Feature                 | Pure TypeScript                       | Enhanced (class-validator)           |
@@ -919,6 +992,7 @@ This library works with:
 
 - ✅ Pure TypeScript classes (no decorators needed)
 - ✅ class-validator decorated classes
+- ✅ `@Expose()` and `@Exclude()` of class-transformer
 - ✅ Mixed usage (some classes with decorators, some without)
 - ✅ All TypeScript types: primitives, arrays, tuples, enums, literals, unions, interfaces, nested objects
 

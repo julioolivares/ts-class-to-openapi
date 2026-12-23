@@ -2,7 +2,7 @@ import { ProjectHost } from './compiler/index.js'
 import type { TimeLimits } from './compiler/index.js'
 import { SchemaBuilder } from './schema-builder.js'
 import { constants } from './transformer.fixtures.js'
-import type { SchemaType, TransformerOptions } from './types.js'
+import type { Direction, SchemaType, TransformerOptions } from './types.js'
 
 interface TransformResult {
   name: string
@@ -10,7 +10,7 @@ interface TransformResult {
 }
 
 /**
- * What is already known about a runtime class. It holds no compiler data, so
+ * What is already known about a runtime class in one direction. It holds no compiler data, so
  * repeated calls work without a running compiler.
  */
 interface ClassResults {
@@ -37,7 +37,10 @@ export class SchemaTransformer {
 
   private readonly project: ProjectHost<SchemaBuilder>
 
-  private readonly classResults = new WeakMap<Function, ClassResults>()
+  private readonly classResults = new WeakMap<
+    Function,
+    Map<Direction | undefined, ClassResults>
+  >()
 
   /** @param limits Only tests need values other than the default ones. */
   constructor(
@@ -66,17 +69,21 @@ export class SchemaTransformer {
     sourceOptions?: {
       packageName: string
       filePath?: string
-    }
+    },
+    direction?: Direction
   ): TransformResult {
     const filePath = sourceOptions?.filePath || ''
     const source = `${cls.name}\n${filePath}`
 
-    const answer = this.classResults.get(cls)?.answers.get(source)
+    const answer = this.classResults
+      .get(cls)
+      ?.get(direction)
+      ?.answers.get(source)
     if (answer) return answer()
 
     return this.project.catalog.mayDeclare(cls.name, filePath)
       ? this.project.use(builder =>
-          this.transformWith(builder, cls, filePath, source)
+          this.transformWith(builder, cls, filePath, source, direction)
         )
       : this.classNotFound(cls)
   }
@@ -85,26 +92,29 @@ export class SchemaTransformer {
     builder: SchemaBuilder,
     cls: Function,
     filePath: string,
-    source: string
+    source: string,
+    direction: Direction | undefined
   ): TransformResult {
     const { name } = cls
     const classNode = builder.findClass(cls, filePath)
     if (!classNode) return this.classNotFound(cls)
 
-    const results: ClassResults = this.classResults.get(cls) ?? {
+    const byDirection = this.classResults.get(cls) ?? new Map()
+    const results: ClassResults = byDirection.get(direction) ?? {
       answers: new Map(),
+    }
+    const remember = (answer: () => TransformResult): void => {
+      results.answers.set(source, answer)
+      byDirection.set(direction, results)
+      this.classResults.set(cls, byDirection)
     }
     const typeArguments = builder.getTypeArguments(name, classNode)
 
     // Generic classes have always returned a new object on every call
     if (typeArguments.size > 0) {
-      const schema = builder.buildSchema(classNode, typeArguments)
+      const schema = builder.buildSchema(classNode, typeArguments, direction)
       const pristine = copySchema(schema)
-      results.answers.set(source, () => ({
-        name,
-        schema: copySchema(pristine),
-      }))
-      this.classResults.set(cls, results)
+      remember(() => ({ name, schema: copySchema(pristine) }))
       return { name, schema }
     }
 
@@ -113,10 +123,9 @@ export class SchemaTransformer {
     const isFirstCall = !results.shared
     const shared = (results.shared ??= {
       name,
-      schema: builder.buildSchema(classNode, typeArguments),
+      schema: builder.buildSchema(classNode, typeArguments, direction),
     })
-    results.answers.set(source, () => shared)
-    this.classResults.set(cls, results)
+    remember(() => shared)
     return isFirstCall ? { ...shared } : shared
   }
 
@@ -141,8 +150,19 @@ export function transform<T>(
   name: string
   schema: SchemaType
 } {
+  const direction = options?.direction
+  if (
+    direction !== undefined &&
+    direction !== 'input' &&
+    direction !== 'output'
+  ) {
+    throw new TypeError(
+      `Invalid direction: ${String(direction)}. It has to be 'input' or 'output'`
+    )
+  }
+
   // Use the singleton instance instead of creating a temporary one
   const transformer = SchemaTransformer.getInstance(undefined, options)
 
-  return transformer.transform(cls, options?.sourceOptions)
+  return transformer.transform(cls, options?.sourceOptions, direction)
 }

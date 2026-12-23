@@ -8,6 +8,16 @@ import {
   ParameterProperties,
   ParameterPropertiesChild,
 } from '../entities/type-classes.js'
+import * as classValidator from 'class-validator'
+import { constants } from '../../src/transformer.fixtures.js'
+import {
+  ValidatedChild,
+  ValidatedGrandchild,
+  ValidatedLists,
+  ValidatedListsChild,
+  ValidatedListsParent,
+  ValidatedOther,
+} from '../entities/exposure-classes.js'
 import { RuleBase, RuleOverride } from '../entities/validation-rule-classes.js'
 
 describe('Properties redeclared in a subclass', () => {
@@ -32,7 +42,7 @@ describe('Properties redeclared in a subclass', () => {
     assert.strictEqual(new Set(required).size, required.length)
   })
 
-  test('should replace the decorators, and what they say of required', () => {
+  test('should only replace the same kind of decorators', () => {
     assert.deepStrictEqual(schemaOf(RuleBase), {
       type: 'object',
       properties: {
@@ -45,10 +55,99 @@ describe('Properties redeclared in a subclass', () => {
       type: 'object',
       properties: {
         name: { type: 'string', maxLength: 9 },
-        amount: { type: 'number', format: 'integer' },
+        amount: { type: 'number', format: 'integer', minimum: 1 },
       },
-      required: ['name'],
     })
+  })
+
+  test('should keep the rules of the parent without other ones', () => {
+    const { properties, required } = schemaOf(ValidatedChild)
+
+    assert.deepStrictEqual(properties, {
+      email: { type: 'string', format: 'email', maxLength: 50 },
+      mobile: { type: 'string', minLength: 3 },
+      note: { type: 'string', minLength: 5 },
+      amount: { type: 'number', format: 'integer', minimum: 1, maximum: 10 },
+      title: { type: 'string' },
+      short: { type: 'string', minLength: 2 },
+      secret: { type: 'string', minLength: 8 },
+    })
+    assert.deepStrictEqual(required, ['email', 'mobile', 'short', 'secret'])
+  })
+
+  test('should replace them with any other rule', () => {
+    const { properties } = schemaOf(ValidatedOther)
+
+    assert.deepStrictEqual(properties.phone, { type: 'string' })
+    assert.deepStrictEqual(properties.email, { type: 'string', maxLength: 80 })
+    assert.strictEqual(properties.amount.minimum, 3)
+    assert.strictEqual(properties.amount.maximum, undefined)
+  })
+
+  test('should apply the rules of every parent', () => {
+    const { properties } = schemaOf(ValidatedGrandchild)
+
+    assert.deepStrictEqual(properties.phone, { type: 'string', minLength: 3 })
+    assert.deepStrictEqual(properties.email, {
+      type: 'string',
+      format: 'email',
+      maxLength: 50,
+    })
+    assert.strictEqual(properties.amount.minimum, 3)
+    assert.strictEqual(properties.amount.maximum, 10)
+  })
+
+  test('should only allow what every parent allows', () => {
+    const text = { type: 'string' }
+
+    assert.deepStrictEqual(schemaOf(ValidatedListsChild).properties, {
+      tags: { type: 'array', items: text, minItems: 3 },
+      kind: { ...text, enum: ['b'] },
+      other: { ...text, not: { enum: ['a', 'b'] } },
+      color: { ...text, enum: ['blue'] },
+      size: { type: 'integer', format: 'int32' },
+      // Nothing is valid, so it shows the nearest rule
+      impossible: { ...text, enum: ['b'] },
+    })
+  })
+
+  test('should not mix them when the class has its own rules', () => {
+    const { properties: first } = schemaOf(ValidatedLists)
+    const { properties: second } = schemaOf(ValidatedListsParent)
+
+    assert.deepStrictEqual(first.kind.enum, ['a', 'b'])
+    assert.strictEqual(second.tags.minItems, 1)
+    assert.deepStrictEqual(second.kind.enum, ['b', 'c'])
+    assert.deepStrictEqual(second.other.not.enum, ['b', 'a'])
+    assert.deepStrictEqual(second.color.enum, ['blue', 'green'])
+    assert.strictEqual(second.size.type, 'number')
+  })
+
+  test('should know every decorator of class-validator', () => {
+    const kinds: Record<string, string[]> = {}
+    for (const [name, create] of Object.entries(classValidator)) {
+      class Sample {}
+      try {
+        const decorate = (create as any)({ name: 'x', validator: {} }, {})
+        decorate(Sample.prototype, 'property')
+      } catch {
+        continue // It is not a decorator of properties
+      }
+      const [metadata] = classValidator
+        .getMetadataStorage()
+        .getTargetValidationMetadatas(Sample, '', false, false)
+      if (metadata) (kinds[metadata.type] ??= []).push(name)
+    }
+    const { ruleDecorators, conditionDecorators } = constants
+
+    assert.deepStrictEqual(
+      kinds.customValidation!.sort(),
+      [...ruleDecorators].sort()
+    )
+    assert.deepStrictEqual(
+      kinds.conditionalValidation!.sort(),
+      [...conditionDecorators].sort()
+    )
   })
 })
 

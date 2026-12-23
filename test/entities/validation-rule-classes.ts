@@ -195,7 +195,7 @@ export class RuleBase {
   amount: number
 }
 
-/** The decorators of the parent are replaced too. */
+/** Each class replaces the rules of the parent, or its condition. */
 export class RuleOverride extends RuleBase {
   @MaxLength(9)
   declare name: string

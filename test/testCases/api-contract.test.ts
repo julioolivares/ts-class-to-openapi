@@ -146,7 +146,7 @@ describe('Comparison with the reference', () => {
 
 /**
  * The types are checked by `tsc --noEmit`, not when the tests run. These are the
- * declarations of the published 1.6.0.
+ * declarations of the published 1.6.0, and the only option added since then.
  */
 type Equal<A, B> =
   (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2
@@ -168,15 +168,25 @@ type PublishedSchema =
   | ({ [key: string]: any } & { $ref: string })
   | ({ [key: string]: any } & { type: 'array' } & { items: PublishedSchema })
 
-type PublishedTransform = <T>(
+type TransformWith<Options> = <T>(
   cls: new (...args: any[]) => T,
-  options?: PublishedOptions
+  options?: Options
 ) => { name: string; schema: PublishedSchema }
+
+type PublishedTransform = TransformWith<PublishedOptions>
+
+interface CurrentOptions extends PublishedOptions {
+  /** Added in 2.1.0. */
+  direction?: 'input' | 'output'
+}
 
 const typesAreTheSame: [
   Equal<keyof typeof import('../../src/index.js'), 'transform'>,
-  Equal<Required<TransformerOptions>, Required<PublishedOptions>>,
-  Equal<Parameters<typeof transform>, Parameters<PublishedTransform>>,
+  Equal<Required<TransformerOptions>, Required<CurrentOptions>>,
+  Equal<
+    Parameters<typeof transform>,
+    Parameters<TransformWith<CurrentOptions>>
+  >,
 ] = [true, true, true]
 const newForOld: PublishedTransform = transform
 const schemas: [

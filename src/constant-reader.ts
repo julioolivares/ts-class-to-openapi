@@ -72,10 +72,16 @@ export class ConstantReader {
 
   /** Whether an object is known to have the property with the value `true`. */
   isEnabled(node: ts.Node, property: string): boolean {
-    const object = this.follow(node)
-    if (!object || !ts.isObjectLiteralExpression(object)) return false
-    const value = this.findProperty(object, property)
+    const value = this.findOption(node, property)
     return !!value && this.read(value) === true
+  }
+
+  /** The same as `findProperty`, for any expression that may be an object. */
+  findOption(node: ts.Node, property: string): ts.Node | null | undefined {
+    const object = this.follow(node)
+    return object && ts.isObjectLiteralExpression(object)
+      ? this.findProperty(object, property)
+      : undefined
   }
 
   private guard<T>(run: () => T): T | undefined {
