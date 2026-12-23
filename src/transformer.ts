@@ -1,17 +1,21 @@
+import { resolve } from 'node:path'
 import { ProjectHost } from './compiler/index.js'
 import type { TimeLimits } from './compiler/index.js'
 import { SchemaBuilder } from './schema-builder.js'
-import { constants } from './transformer.fixtures.js'
 import type { Direction, SchemaType, TransformerOptions } from './types.js'
 
+/** Taken when the module is loaded, so a later `chdir` does not change it. */
+const DEFAULT_TS_CONFIG_PATH = resolve(process.cwd(), 'tsconfig.json')
+
+/** What `transform` returns. */
 interface TransformResult {
   name: string
   schema: SchemaType
 }
 
 /**
- * What is already known about a runtime class in one direction. It holds no compiler data, so
- * repeated calls work without a running compiler.
+ * What is already known about a runtime class in one direction. It holds no
+ * compiler data, so repeated calls work without a running compiler.
  */
 interface ClassResults {
   /** The object that every repeated call for a non generic class receives. */
@@ -32,7 +36,35 @@ function copySchema<T>(value: T): T {
   ) as T
 }
 
-export class SchemaTransformer {
+/** What a class that nobody declares may be: any object. */
+const createUnknownResult = (name: string): TransformResult => ({
+  name,
+  schema: {
+    type: 'object',
+    required: [],
+    properties: {},
+    additionalProperties: true,
+  },
+})
+
+/** @throws If the direction is not a valid one, whatever its type says. */
+function checkDirection(direction: Direction | undefined): void {
+  if (
+    direction !== undefined &&
+    direction !== 'input' &&
+    direction !== 'output'
+  ) {
+    throw new TypeError(
+      `Invalid direction: ${String(direction)}. It has to be 'input' or 'output'`
+    )
+  }
+}
+
+/**
+ * Answers the calls to `transform` for one project, and remembers the answers so
+ * that each class is only described once in each direction.
+ */
+class SchemaTransformer {
   private static instance: SchemaTransformer | undefined
 
   private readonly project: ProjectHost<SchemaBuilder>
@@ -44,18 +76,19 @@ export class SchemaTransformer {
 
   /** @param limits Only tests need values other than the default ones. */
   constructor(
-    tsConfigPath: string = constants.TS_CONFIG_DEFAULT_PATH,
+    tsConfigPath: string = DEFAULT_TS_CONFIG_PATH,
     options: TransformerOptions = {},
     limits: Partial<TimeLimits> = {}
   ) {
     this.project = new ProjectHost({
       tsConfigPath: tsConfigPath || 'tsconfig.json',
       createView: project => new SchemaBuilder(project),
-      closeWhenIdle: options.autoCleanup ?? true,
+      autoCleanup: options.autoCleanup ?? true,
       limits,
     })
   }
 
+  /** The one of the application, created with the options of the first call. */
   public static getInstance(
     tsConfigPath?: string,
     options?: TransformerOptions
@@ -64,6 +97,7 @@ export class SchemaTransformer {
     return SchemaTransformer.instance
   }
 
+  /** The schema of a class, or any object with a warning if nobody declares it. */
   public transform(
     cls: Function,
     sourceOptions?: {
@@ -81,23 +115,31 @@ export class SchemaTransformer {
       ?.answers.get(source)
     if (answer) return answer()
 
-    return this.project.catalog.mayDeclare(cls.name, filePath)
+    const result = this.project.catalog.mayDeclare(cls.name, filePath)
       ? this.project.use(builder =>
-          this.transformWith(builder, cls, filePath, source, direction)
+          this.describe(builder, cls, filePath, source, direction)
         )
-      : this.classNotFound(cls)
+      : undefined
+    if (result) return result
+
+    console.warn(`Class ${cls.name} not found in any source file.`)
+    return createUnknownResult(cls.name)
   }
 
-  private transformWith(
+  /**
+   * Describes a class that is declared, and remembers how to answer again.
+   * @param source The key of the answer.
+   */
+  private describe(
     builder: SchemaBuilder,
     cls: Function,
     filePath: string,
     source: string,
     direction: Direction | undefined
-  ): TransformResult {
+  ): TransformResult | undefined {
     const { name } = cls
     const classNode = builder.findClass(cls, filePath)
-    if (!classNode) return this.classNotFound(cls)
+    if (!classNode) return undefined
 
     const byDirection = this.classResults.get(cls) ?? new Map()
     const results: ClassResults = byDirection.get(direction) ?? {
@@ -108,7 +150,7 @@ export class SchemaTransformer {
       byDirection.set(direction, results)
       this.classResults.set(cls, byDirection)
     }
-    const typeArguments = builder.getTypeArguments(name, classNode)
+    const typeArguments = builder.findTypeArguments(name, classNode)
 
     // Generic classes have always returned a new object on every call
     if (typeArguments.size > 0) {
@@ -128,22 +170,11 @@ export class SchemaTransformer {
     remember(() => shared)
     return isFirstCall ? { ...shared } : shared
   }
-
-  private classNotFound(cls: Function): TransformResult {
-    console.warn(`Class ${cls.name} not found in any source file.`)
-    return {
-      name: cls.name,
-      schema: {
-        type: 'object',
-        required: [],
-        properties: {},
-        additionalProperties: true,
-      },
-    }
-  }
 }
 
-export function transform<T>(
+// What the applications call: it describes a class with the instance that all of
+// them share. Not a doc comment, because it would be part of the published types.
+function transform<T>(
   cls: new (...args: any[]) => T,
   options?: TransformerOptions
 ): {
@@ -151,18 +182,12 @@ export function transform<T>(
   schema: SchemaType
 } {
   const direction = options?.direction
-  if (
-    direction !== undefined &&
-    direction !== 'input' &&
-    direction !== 'output'
-  ) {
-    throw new TypeError(
-      `Invalid direction: ${String(direction)}. It has to be 'input' or 'output'`
-    )
-  }
+  checkDirection(direction)
 
   // Use the singleton instance instead of creating a temporary one
   const transformer = SchemaTransformer.getInstance(undefined, options)
 
   return transformer.transform(cls, options?.sourceOptions, direction)
 }
+
+export { SchemaTransformer, transform }

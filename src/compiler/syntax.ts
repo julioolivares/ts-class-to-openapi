@@ -26,13 +26,10 @@ export {
 } from 'typescript/sync'
 export type {
   IndexInfo,
-  IntersectionType,
   ObjectType,
   Symbol,
   TupleTypeReference,
   Type,
-  TypeReference,
-  UnionType,
 } from 'typescript/sync'
 export {
   isArrayLiteralExpression,
@@ -83,14 +80,10 @@ export {
   SyntaxKind,
 } from 'typescript/ast'
 export type {
-  ArrayLiteralExpression,
-  ArrayTypeNode,
   CallExpression,
   ClassDeclaration,
   ClassElement,
-  Declaration,
   EnumMember,
-  Expression,
   GetAccessorDeclaration,
   Identifier,
   LiteralTypeNode,
@@ -125,7 +118,7 @@ function getTextOfJSDocComment(comment: JSDoc['comment']): string | undefined {
 }
 
 /** All the text of the JSDoc comments of a declaration. */
-export function getJsDocText(node: Node): string | undefined {
+function getJsDocText(node: Node): string | undefined {
   const texts = getJSDocCommentsAndTags(node)
     .filter(isJSDoc)
     .map(({ comment }) => getTextOfJSDocComment(comment)?.trim())
@@ -134,7 +127,7 @@ export function getJsDocText(node: Node): string | undefined {
 }
 
 /** Whether a declaration is private or protected. */
-export function isHidden(modifiers: NodeArray<Node> | undefined): boolean {
+function isHidden(modifiers: NodeArray<Node> | undefined): boolean {
   return !!modifiers?.some(
     ({ kind }) =>
       kind === SyntaxKind.PrivateKeyword || kind === SyntaxKind.ProtectedKeyword
@@ -145,12 +138,12 @@ const isClassHandle = (handle: NodeHandle<Declaration>): boolean =>
   handle.kind === SyntaxKind.ClassDeclaration
 
 /** Whether a symbol is declared as a class, without fetching the declaration. */
-export function hasClassDeclaration(symbol: Symbol): boolean {
+function hasClassDeclaration(symbol: Symbol): boolean {
   return symbol.declarations.some(isClassHandle)
 }
 
-/** Returns the class declaration of a symbol, if it has one. */
-export function findClassDeclaration(
+/** The class declaration of a symbol, if it has one. */
+function findClassDeclaration(
   symbol: Symbol | undefined
 ): ClassDeclaration | undefined {
   const declaration = symbol?.declarations.find(isClassHandle)?.resolve()
@@ -159,10 +152,8 @@ export function findClassDeclaration(
     : undefined
 }
 
-/** Returns the type alias of a symbol, if it is one. */
-export function findTypeAlias(
-  symbol: Symbol
-): TypeAliasDeclaration | undefined {
+/** The declaration of a type alias, if the symbol is one. */
+function findTypeAlias(symbol: Symbol): TypeAliasDeclaration | undefined {
   const declaration = symbol.declarations
     .find(({ kind }) => kind === SyntaxKind.TypeAliasDeclaration)
     ?.resolve()
@@ -176,13 +167,23 @@ const DEFAULT_LIBRARY =
   /\/typescript(?:-[^/]+)?\/lib\/lib\.(?:[^/]+\.)?d\.[cm]?ts$/
 
 /** Whether some declaration is in a package or in the default libraries. */
-export function isExternal(symbol: Symbol): boolean {
+function isExternal(symbol: Symbol): boolean {
   return symbol.declarations.some(
     ({ path }) => path.includes('/node_modules/') || DEFAULT_LIBRARY.test(path)
   )
 }
 
 /** Whether some declaration is in the default libraries of TypeScript. */
-export function isFromDefaultLibrary(symbol: Symbol): boolean {
+function isFromDefaultLibrary(symbol: Symbol): boolean {
   return symbol.declarations.some(({ path }) => DEFAULT_LIBRARY.test(path))
+}
+
+export {
+  findClassDeclaration,
+  findTypeAlias,
+  getJsDocText,
+  hasClassDeclaration,
+  isExternal,
+  isFromDefaultLibrary,
+  isHidden,
 }

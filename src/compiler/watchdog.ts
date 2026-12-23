@@ -24,7 +24,7 @@ for (;;) {
  * another thread can act. Ending the process makes the request fail, and that
  * unblocks the caller.
  */
-export class Watchdog {
+class Watchdog {
   private readonly counter = new Int32Array(new SharedArrayBuffer(4))
   private worker: Worker | undefined
 
@@ -55,8 +55,11 @@ export class Watchdog {
     }
   }
 
+  /** Ends the thread. The compiler keeps running. */
   stop(): void {
     this.worker?.terminate().catch(() => {})
     this.worker = undefined
   }
 }
+
+export { Watchdog }

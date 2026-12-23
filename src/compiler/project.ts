@@ -5,14 +5,14 @@ import { CachedChecker } from './checker.js'
 import { SourceIndex } from './sources.js'
 
 /** What a tsconfig file says, already resolved. It does not need a compiler. */
-export interface ProjectConfig {
+interface ProjectConfig {
   readonly cwd: string
   readonly rootFiles: string[]
   readonly compilerOptions: CompilerOptions
 }
 
 /** A program loaded by a running compiler. */
-export interface Project {
+interface Project {
   readonly checker: CachedChecker
   readonly sources: SourceIndex
 }
@@ -66,8 +66,12 @@ function replaceBaseUrlWithPaths(options: CompilerOptions): CompilerOptions {
   return { ...rest, paths }
 }
 
-/** @throws If the tsconfig file cannot be read or parsed. */
-export function readProjectConfig(
+/**
+ * Resolves a tsconfig file, with the options that a program needs to be asked
+ * about its types and never writes anything.
+ * @throws If the file cannot be read or parsed, after saying it in the console.
+ */
+function readProjectConfig(
   api: API,
   tsConfigPath: string,
   cwd: string
@@ -106,7 +110,8 @@ export function readProjectConfig(
   }
 }
 
-export function loadProject(api: API, config: ProjectConfig): Project {
+/** Creates the program of a project in a running compiler. */
+function loadProject(api: API, config: ProjectConfig): Project {
   const { rootFiles, compilerOptions } = config
   const snapshot = api.createSnapshot({
     createPrograms: [{ rootFiles, compilerOptions }],
@@ -127,3 +132,5 @@ export function loadProject(api: API, config: ProjectConfig): Project {
     sources: new SourceIndex(program, config),
   }
 }
+
+export { loadProject, readProjectConfig, type Project, type ProjectConfig }

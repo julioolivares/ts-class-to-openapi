@@ -1,11 +1,5 @@
 import type * as ts from './compiler/index.js'
-import type { TypeArguments } from './type-schemas.js'
-
-type Property =
-  | ({ [key: string]: any } & { type: string } & {
-      description?: string | undefined
-    })
-  | SchemaType
+import type { TypeArguments } from './type-arguments.js'
 
 // Support for both regular schemas and $ref schemas (OpenAPI 3.1)
 type SchemaType =
@@ -18,16 +12,21 @@ type SchemaType =
   | ({ [key: string]: any } & { type: 'array' } & { items: SchemaType })
 
 /**
- * Information about a class-validator decorator found on a property.
+ * Information about a decorator found on a property or a class.
  * @interface DecoratorInfo
  */
 interface DecoratorInfo {
-  /** The name of the decorator (e.g., "IsString", "MinLength") */
+  /** The name of the decorator (e.g., "IsString", "Expose") */
   name: string
   /** The decorator in the source */
   node: ts.Node
   /** Arguments passed to the decorator, as they are written */
   arguments: readonly ts.Node[]
+}
+
+/** What has some decorators: a property, or a class if there is no name. */
+type Decorated = Pick<PropertyInfo, 'owner' | 'decorators'> & {
+  readonly name?: string
 }
 
 /** What `plainToInstance` accepts, or what `instanceToPlain` returns. */
@@ -53,7 +52,8 @@ interface PropertyInfo {
   isOptional: boolean
   /** Whether it is private or protected, so only its decorators count */
   isHidden: boolean
-  jsComment?: string | undefined
+  /** The text of its JSDoc comments */
+  description: string | undefined
 }
 
 /**
@@ -117,7 +117,7 @@ interface TransformerOptions {
 
 export {
   type SchemaType,
-  type Property,
+  type Decorated,
   type DecoratorInfo,
   type Direction,
   type PropertyInfo,

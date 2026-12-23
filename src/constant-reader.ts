@@ -8,14 +8,14 @@ const MAX_DEPTH = 50
  * Reads values from the source, without running any code. Everything that is
  * not a constant, or that cannot be read safely, is `undefined`.
  */
-export class ConstantReader {
+class ConstantReader {
   private depth = 0
 
   constructor(private readonly checker: ts.CachedChecker) {}
 
   /** A text, a number or a boolean. */
   read(node: ts.Node): LiteralValue | undefined {
-    return this.guard(() => {
+    return this.limitDepth(() => {
       const literal = readLiteral(node)
       if (literal !== undefined) return literal
       if (ts.isArrayLiteralExpression(node) || isObjectOrPattern(node)) {
@@ -37,9 +37,12 @@ export class ConstantReader {
     })
   }
 
-  /** The values of a list. */
+  /**
+   * The values of a list, without the elements that are `null` or `undefined`.
+   * If any other element cannot be read, neither can the list.
+   */
   readList(node: ts.Node): LiteralValue[] | undefined {
-    return this.guard(() => {
+    return this.limitDepth(() => {
       const list = this.follow(node)
       if (!list || !ts.isArrayLiteralExpression(list)) return undefined
 
@@ -72,19 +75,26 @@ export class ConstantReader {
 
   /** Whether an object is known to have the property with the value `true`. */
   isEnabled(node: ts.Node, property: string): boolean {
-    const value = this.findOption(node, property)
+    const value = this.findPropertyValue(node, property)
     return !!value && this.read(value) === true
   }
 
-  /** The same as `findProperty`, for any expression that may be an object. */
-  findOption(node: ts.Node, property: string): ts.Node | null | undefined {
+  /**
+   * What gives its value to a property of an expression, `null` if there is no
+   * such property and `undefined` if it is not possible to know.
+   */
+  findPropertyValue(
+    node: ts.Node,
+    property: string
+  ): ts.Node | null | undefined {
     const object = this.follow(node)
     return object && ts.isObjectLiteralExpression(object)
-      ? this.findProperty(object, property)
+      ? this.findValueInObject(object, property)
       : undefined
   }
 
-  private guard<T>(run: () => T): T | undefined {
+  /** Runs a step, unless there are too many ones inside each other. */
+  private limitDepth<T>(run: () => T): T | undefined {
     if (this.depth >= MAX_DEPTH) return undefined
     this.depth++
     try {
@@ -94,6 +104,7 @@ export class ConstantReader {
     }
   }
 
+  /** The result of an operation between constants. */
   private calculate(node: ts.Node): LiteralValue | undefined {
     if (ts.isPrefixUnaryExpression(node)) {
       const value = this.read(node.operand)
@@ -117,7 +128,7 @@ export class ConstantReader {
 
   /** Replaces names with the expression that gives them their value. */
   private follow(node: ts.Node): ts.Node | undefined {
-    return this.guard(() => {
+    return this.limitDepth(() => {
       if (
         ts.isParenthesizedExpression(node) ||
         ts.isAsExpression(node) ||
@@ -146,7 +157,9 @@ export class ConstantReader {
           ? node.name.text
           : this.read(node.argumentExpression)
         const value =
-          key === undefined ? undefined : this.findProperty(object, `${key}`)
+          key === undefined
+            ? undefined
+            : this.findValueInObject(object, `${key}`)
         return value ? this.follow(value) : undefined
       }
       // `limits.MAX`, where `limits` is a module
@@ -156,12 +169,10 @@ export class ConstantReader {
     })
   }
 
+  /** The value of a constant, if the symbol is one. */
   private followSymbol(symbol: ts.Symbol | undefined): ts.Node | undefined {
     if (!symbol) return undefined
-    const { valueDeclaration } =
-      symbol.flags & ts.SymbolFlags.Alias
-        ? this.checker.getAliasedSymbol(symbol)
-        : symbol
+    const { valueDeclaration } = this.checker.resolveAlias(symbol)
     if (valueDeclaration?.kind !== ts.SyntaxKind.VariableDeclaration) {
       return undefined
     }
@@ -174,11 +185,8 @@ export class ConstantReader {
       : undefined
   }
 
-  /**
-   * What gives its value to a property, `null` if there is no such property and
-   * `undefined` if it is not possible to know.
-   */
-  private findProperty(
+  /** What `findPropertyValue` returns, for an object literal. */
+  private findValueInObject(
     object: ts.ObjectLiteralExpression,
     name: string
   ): ts.Node | null | undefined {
@@ -187,7 +195,7 @@ export class ConstantReader {
       if (ts.isSpreadAssignment(property)) {
         const spread = this.follow(property.expression)
         if (!spread || !ts.isObjectLiteralExpression(spread)) return undefined
-        const value = this.findProperty(spread, name)
+        const value = this.findValueInObject(spread, name)
         if (value === null) continue
         return value
       }
@@ -223,6 +231,7 @@ const CALCULATIONS: ReadonlyMap<
   [ts.SyntaxKind.AsteriskAsteriskToken, (left, right) => left ** right],
 ])
 
+/** The value of a text, a number or a boolean written there. */
 function readLiteral(node: ts.Node): LiteralValue | undefined {
   if (ts.isNumericLiteral(node)) return Number(node.text)
   if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) {
@@ -243,6 +252,8 @@ const isObjectFreeze = (node: ts.Node): boolean =>
   node.name.text === 'freeze'
 
 /** Whether an expression is `null` or `undefined`. */
-export const isNothing = (node: ts.Node): boolean =>
+const isNothing = (node: ts.Node): boolean =>
   node.kind === ts.SyntaxKind.NullKeyword ||
   (ts.isIdentifier(node) && node.text === 'undefined')
+
+export { ConstantReader, isNothing }

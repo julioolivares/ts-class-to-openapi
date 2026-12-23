@@ -2,6 +2,7 @@ import {
   paginatedModule,
   UserReference,
 } from '../test/entities/evaluation/baePaginatedResponse-classes.js'
+import { transform } from './index.js'
 
 /**
  * Represents a user in the system.
@@ -22,8 +23,6 @@ class User {
    */
   profilePicture?: File
 }
-
-import { transform } from './index.js'
 
 const schema = transform(User)
 

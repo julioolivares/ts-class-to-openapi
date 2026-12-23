@@ -10,7 +10,7 @@ import type {
 import type { EnumMember, Node } from 'typescript/ast'
 
 /** What an object type has. */
-export interface ObjectMembers {
+interface ObjectMembers {
   readonly properties: readonly Symbol[]
   readonly indexInfos: readonly IndexInfo[]
   /** Whether it can be called, or created with `new`. */
@@ -22,10 +22,11 @@ export interface ObjectMembers {
  *
  * Every checker call is a synchronous round trip to the compiler process and
  * the client does not remember the answers. The program never changes while the
- * project is open, so each question is asked only once. This also keeps the
- * compiler from growing when the same classes are requested again and again.
+ * project is open, so each question is asked only once, unless its method says
+ * something else. This also keeps the compiler from growing when the same
+ * classes are requested again and again.
  */
-export class CachedChecker {
+class CachedChecker {
   private readonly types = new Map<Node, Type>()
   private readonly symbols = new Map<Node, Symbol | undefined>()
   private readonly aliasedSymbols = new Map<Symbol, Symbol>()
@@ -70,7 +71,7 @@ export class CachedChecker {
     }
   }
 
-  /** The same for the symbols of many names. */
+  /** Loads the symbols of many names in the same way, in one round trip. */
   prefetchSymbols(nodes: readonly Node[]): void {
     const missing = [...new Set(nodes)].filter(node => !this.symbols.has(node))
     if (missing.length < 2) return
@@ -83,6 +84,7 @@ export class CachedChecker {
     }
   }
 
+  /** The type of an expression, a declaration or the code of a type. */
   getTypeAtLocation(node: Node): Type {
     let type = this.types.get(node)
     if (!type) {
@@ -92,6 +94,7 @@ export class CachedChecker {
     return type
   }
 
+  /** What a name refers to, which may be the alias made by an import. */
   getSymbolAtLocation(node: Node): Symbol | undefined {
     if (!this.symbols.has(node)) {
       this.symbols.set(node, this.checker.getSymbolAtLocation(node))
@@ -99,7 +102,9 @@ export class CachedChecker {
     return this.symbols.get(node)
   }
 
-  getAliasedSymbol(symbol: Symbol): Symbol {
+  /** What an import refers to, or the same symbol if it is not an import. */
+  resolveAlias(symbol: Symbol): Symbol {
+    if (!(symbol.flags & SymbolFlags.Alias)) return symbol
     let aliased = this.aliasedSymbols.get(symbol)
     if (!aliased) {
       aliased = this.checker.getAliasedSymbol(symbol)
@@ -108,6 +113,7 @@ export class CachedChecker {
     return aliased
   }
 
+  /** How TypeScript writes a type in its messages. */
   typeToString(type: Type): string {
     let name = this.typeNames.get(type)
     if (name === undefined) {
@@ -117,6 +123,7 @@ export class CachedChecker {
     return name
   }
 
+  /** What an instance of a generic type gives to each of its parameters. */
   getTypeArguments(type: TypeReference): readonly Type[] {
     let args = this.typeArguments.get(type)
     if (!args) {
@@ -153,7 +160,7 @@ export class CachedChecker {
     return !!this.recordSymbol && type.getSymbol() === this.recordSymbol
   }
 
-  /** The variable that `{ name }` takes its value from. */
+  /** The variable that `{ name }` takes its value from. It is not remembered. */
   getShorthandValueSymbol(node: Node): Symbol | undefined {
     return this.checker.getShorthandAssignmentValueSymbol(node)
   }
@@ -190,7 +197,7 @@ export class CachedChecker {
     return symbols.map(({ symbol }) => this.symbolTypes.get(symbol)!)
   }
 
-  /** Values of the enum members, not remembered: ask once per enum. */
+  /** Values of the enum members. They are not remembered: ask once per enum. */
   getConstantValues(
     members: readonly EnumMember[]
   ): readonly (string | number | undefined)[] {
@@ -199,3 +206,5 @@ export class CachedChecker {
     )
   }
 }
+
+export { CachedChecker }

@@ -1,95 +1,18 @@
-import path from 'path'
+/**
+ * The decorators that the library knows, by name: the ones of class-validator,
+ * which describe a value, and the ones of class-transformer, which choose the
+ * properties.
+ */
 
-const messages = {
-  errors: {
-    tsconfigNotFound: (path: string) => `tsconfig.json not found at ${path}`,
-    classNotFound: (className: string) =>
-      `Class ${className} not found in source files`,
-    fileNotFound: (filePath: string) => `File ${filePath} not found`,
-  },
-}
-
-const TS_CONFIG_DEFAULT_PATH = path.resolve(process.cwd(), 'tsconfig.json')
-
-const JS_KEYWORDS: ReadonlySet<string> = new Set([
-  'constructor',
-  'static',
-  'get',
-  'set',
-  'async',
-  'return',
-  'if',
-  'else',
-  'for',
-  'while',
-  'switch',
-  'case',
-  'break',
-  'throw',
-  'new',
-  'delete',
-  'typeof',
-  'void',
-  'try',
-  'catch',
-  'finally',
-  'this',
-  'super',
-  'class',
-  'const',
-  'let',
-  'var',
-  'function',
-  'yield',
-  'await',
-  'import',
-  'export',
-  'default',
-  'extends',
-  'implements',
-  'in',
-  'of',
-  'do',
-  'with',
-  'continue',
-  'instanceof',
-  'true',
-  'false',
-  'null',
-  'undefined',
-])
-
-const jsPrimitives = {
-  String: { type: 'String', value: 'string' },
-  Any: { type: 'Any', value: 'string' },
-  Unknown: { type: 'Unknown', value: 'string' },
-  // On purpose: most numbers of a class without decorators are identifiers, and
-  // the examples made from the schema must not show decimals. @IsNumber() asks
-  // for them.
-  Number: { type: 'Number', value: 'number', format: 'integer' },
-  Boolean: { type: 'Boolean', value: 'boolean' },
-  Symbol: { type: 'Symbol', value: 'string' },
-  BigInt: { type: 'BigInt', value: 'integer', format: 'int64' },
-  null: { type: 'null', value: 'null' },
-  Object: { type: 'Object', value: 'object' },
-  Array: { type: 'Array', value: 'array' },
-  Date: { type: 'Date', value: 'string', format: 'date-time' },
-  Function: { type: 'Function', value: 'function' },
-  Buffer: { type: 'Buffer', value: 'string', format: 'binary' },
-  Uint8Array: { type: 'Uint8Array', value: 'string', format: 'binary' },
-  UploadFile: { type: 'UploadFile', value: 'string', format: 'binary' },
-  UploadFileDto: { type: 'UploadFileDto', value: 'string', format: 'binary' },
-  File: { type: 'File', value: 'string', format: 'binary' },
-}
-
+/** The ones that change a schema, with what they say that a value is. */
 const validatorDecorators = {
-  Length: { name: 'Length', type: 'string' },
-  MinLength: { name: 'MinLength', type: 'string' },
-  MaxLength: { name: 'MaxLength', type: 'string' },
+  Length: { name: 'Length' },
+  MinLength: { name: 'MinLength' },
+  MaxLength: { name: 'MaxLength' },
   IsInt: { name: 'IsInt', type: 'integer', format: 'int32' },
   IsNumber: { name: 'IsNumber', type: 'number', format: 'double' },
-  IsString: { name: 'IsString', type: 'string', format: 'string' },
-  IsPositive: { name: 'IsPositive', type: 'integer' },
+  IsString: { name: 'IsString', type: 'string' },
+  IsPositive: { name: 'IsPositive' },
   IsDate: { name: 'IsDate', type: 'string', format: 'date-time' },
   IsEmail: { name: 'IsEmail', type: 'string', format: 'email' },
   IsNotEmpty: { name: 'IsNotEmpty' },
@@ -101,7 +24,7 @@ const validatorDecorators = {
   ArrayNotEmpty: { name: 'ArrayNotEmpty' },
   ArrayMaxSize: { name: 'ArrayMaxSize' },
   ArrayMinSize: { name: 'ArrayMinSize' },
-  IsEnum: { name: 'IsEnum', type: 'string' },
+  IsEnum: { name: 'IsEnum' },
   IsIn: { name: 'IsIn' },
   IsNotIn: { name: 'IsNotIn' },
   Matches: { name: 'Matches' },
@@ -224,7 +147,7 @@ const ruleDecorators: ReadonlySet<string> = new Set([
   'ValidateBy',
 ])
 
-/** The ones that say when the rules are checked. */
+/** The ones of class-validator that say when its rules are checked. */
 const conditionDecorators: ReadonlySet<string> = new Set([
   'IsOptional',
   'ValidateIf',
@@ -233,20 +156,9 @@ const conditionDecorators: ReadonlySet<string> = new Set([
 /** The decorators of class-transformer that change the properties. */
 const transformerDecorators = { Expose: 'Expose', Exclude: 'Exclude' }
 
-const tsUtilityTypes = {
-  Partial: { type: 'Partial', value: 'Partial<' },
-  Required: { type: 'Required', value: 'Required<' },
-}
-
-const constants = {
-  TS_CONFIG_DEFAULT_PATH,
-  JS_KEYWORDS,
-  jsPrimitives,
-  validatorDecorators,
-  ruleDecorators,
+export {
   conditionDecorators,
+  ruleDecorators,
   transformerDecorators,
-  tsUtilityTypes,
+  validatorDecorators,
 }
-
-export { messages, constants }

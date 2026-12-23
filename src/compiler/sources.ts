@@ -5,13 +5,15 @@ import { isClassDeclaration } from 'typescript/ast'
 import type { ClassDeclaration, SourceFile } from 'typescript/ast'
 import type { ProjectConfig } from './project.js'
 
-export interface IndexedFile {
+/** A file of the program, with its syntax tree. */
+interface IndexedFile {
   /** Position of the file in the program, which decides who comes first. */
   readonly fileIndex: number
   readonly sourceFile: SourceFile
 }
 
-export interface ClassMatch extends IndexedFile {
+/** A class, and the file that declares it. */
+interface ClassMatch extends IndexedFile {
   readonly node: ClassDeclaration
 }
 
@@ -67,19 +69,21 @@ const detach = (text: string): string => Buffer.from(text).toString()
  * It only holds strings, so it is still useful after the compiler is closed: a
  * class that is not here does not exist, and nobody needs to be asked.
  */
-export class SourceCatalog {
+class SourceCatalog {
   private readonly filesByClass = new Map<string, number[]>()
   /** Files whose text could not be searched, so they may declare anything. */
   private unsearchable: number[] = []
-  /** Files that may contain a call to `transform`. */
-  readonly filesCallingTransform: number[] = []
+  /** Files where the name `transform` appears, so they may call it. */
+  readonly filesMentioningTransform: number[] = []
 
   /** @param filePaths What `sourceOptions.filePath` is compared to. */
   constructor(
     readonly fileNames: readonly string[],
     private readonly filePaths: readonly string[]
   ) {
-    fileNames.forEach((fileName, fileIndex) => this.search(fileName, fileIndex))
+    fileNames.forEach((fileName, fileIndex) =>
+      this.addFile(fileName, fileIndex)
+    )
   }
 
   /** False only if no file chosen by `filePath` declares the class. */
@@ -131,22 +135,23 @@ export class SourceCatalog {
     this.unsearchable = []
   }
 
-  private search(fileName: string, fileIndex: number): void {
+  /** Records what the text of a file says. */
+  private addFile(fileName: string, fileIndex: number): void {
     // Declaration files cannot contain calls
     const mayCall = !DECLARATION_FILE.test(fileName)
     const content = this.read(fileName)
 
     if (!content) {
       this.unsearchable.push(fileIndex)
-      if (mayCall) this.filesCallingTransform.push(fileIndex)
+      if (mayCall) this.filesMentioningTransform.push(fileIndex)
       return
     }
 
     if (mayCall && TRANSFORM_NAME.test(content.toString('latin1'))) {
-      this.filesCallingTransform.push(fileIndex)
+      this.filesMentioningTransform.push(fileIndex)
     }
     if (content.includes('class')) {
-      this.searchClasses(content.toString('utf8'), fileIndex)
+      this.addClasses(content.toString('utf8'), fileIndex)
     }
   }
 
@@ -161,7 +166,7 @@ export class SourceCatalog {
     }
   }
 
-  private searchClasses(text: string, fileIndex: number): void {
+  private addClasses(text: string, fileIndex: number): void {
     const names = new Set<string>()
     for (
       let start = text.indexOf('class');
@@ -194,7 +199,7 @@ export class SourceCatalog {
  * declare the class according to the catalog are fetched. The catalog can only
  * be wrong by naming too many files: the syntax tree always decides.
  */
-export class SourceIndex {
+class SourceIndex {
   readonly catalog: SourceCatalog
   private readonly matches = new Map<string, readonly ClassMatch[]>()
 
@@ -225,13 +230,14 @@ export class SourceIndex {
     return matches.filter(({ fileIndex }) => files.includes(fileIndex))
   }
 
-  /** Files that may contain a call to `transform`, in program order. */
-  filesCallingTransform(): IndexedFile[] {
-    return this.catalog.filesCallingTransform.flatMap(fileIndex =>
+  /** Files where the name `transform` appears, in program order. */
+  filesMentioningTransform(): IndexedFile[] {
+    return this.catalog.filesMentioningTransform.flatMap(fileIndex =>
       this.load(fileIndex)
     )
   }
 
+  /** Reads the syntax trees that the catalog suggests, and corrects it. */
   private loadClasses(name: string): readonly ClassMatch[] {
     this.catalog.resolveUnsearchable(fileIndex =>
       this.classesIn(fileIndex).flatMap(({ node }) => node.name?.text ?? [])
@@ -250,6 +256,7 @@ export class SourceIndex {
     return matches
   }
 
+  /** Every top level class of a file. */
   private classesIn(fileIndex: number): ClassMatch[] {
     return this.load(fileIndex).flatMap(file =>
       file.sourceFile.statements
@@ -258,9 +265,12 @@ export class SourceIndex {
     )
   }
 
+  /** The syntax tree of a file, or nothing if the program does not have it. */
   private load(fileIndex: number): IndexedFile[] {
     const fileName = this.catalog.fileNames[fileIndex]!
     const sourceFile = this.program.getSourceFile(fileName)
     return sourceFile ? [{ fileIndex, sourceFile }] : []
   }
 }
+
+export { SourceCatalog, SourceIndex, type ClassMatch }

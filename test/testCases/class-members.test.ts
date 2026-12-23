@@ -9,7 +9,7 @@ import {
   ParameterPropertiesChild,
 } from '../entities/type-classes.js'
 import * as classValidator from 'class-validator'
-import { constants } from '../../src/transformer.fixtures.js'
+import * as constants from '../../src/decorators.js'
 import {
   ValidatedChild,
   ValidatedGrandchild,

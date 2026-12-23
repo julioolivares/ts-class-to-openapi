@@ -948,7 +948,7 @@ The direction also applies to the classes inside the class. Without it, the rule
 - These schemas are only true if the data really goes through class-transformer. In the output that means `instanceToPlain`, or `ClassSerializerInterceptor` in NestJS. If you return the object as it is, nothing is removed or renamed.
 - `groups`, `since` and `until` depend on the options of each request, which the library cannot know. The property stays in the schema, but it is never in `required`.
 - `@Transform()` and `@Type()` are not read. The type is always the one that the property declares.
-- The options have to be constants, like [the values of the other decorators](#values-of-the-decorators). The ones that cannot be read are ignored, with a warning in the console.
+- The options have to be constants, like [the values of the other decorators](#values-of-the-decorators). The ones that cannot be read are ignored, with a warning in the console. The value in `groups: value`, `since: value` or `until: value` is not needed: if it cannot be read there is no warning, and the property is just not required.
 - A getter is never part of the input, not even with a setter.
 - class-transformer does not support its decorators in the parameters of a constructor. If you have your own ones there, they apply to the property.
 

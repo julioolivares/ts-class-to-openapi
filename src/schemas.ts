@@ -1,27 +1,27 @@
-import { constants } from './transformer.fixtures.js'
-
-const { jsPrimitives } = constants
+import { jsPrimitives } from './primitives.js'
 
 /** A JSON Schema that is being built. */
-export type Schema = Record<string, any>
+type Schema = Record<string, any>
 
-export type LiteralValue = string | number | boolean
+/** What the values of an `enum` may be, apart from `null`. */
+type LiteralValue = string | number | boolean
 
 /** What is known about any type that the library does not describe. */
-export const createGenericObject = (): Schema => ({
+const createGenericObject = (): Schema => ({
   type: 'object',
   properties: {},
   additionalProperties: true,
 })
 
-export const createReference = (name: string): Schema => ({
+/** Refers to a class by its name in the document of the client. */
+const createReference = (name: string): Schema => ({
   $ref: `#/components/schemas/${name}`,
 })
 
 const createNull = (): Schema => ({ type: jsPrimitives.null.value })
 
 /** Schema of a type that TypeScript or the platform define, by its name. */
-export function createPrimitive(name: string): Schema {
+function createPrimitive(name: string): Schema {
   switch (name.toLowerCase()) {
     case 'number':
       return {
@@ -82,10 +82,27 @@ const isPlainNumber = (schema: Schema): boolean =>
 const isListOfValues = (schema: Schema): boolean =>
   Array.isArray(schema.enum) && hasOnly(schema, 'type', 'enum')
 
-export function createEnum(values: readonly LiteralValue[]): Schema {
+/** Only these values, with the types that they have. */
+function createEnum(values: readonly LiteralValue[]): Schema {
   const types = [...new Set(values.map(value => typeof value as string))]
   return { type: unwrapSingle(types), enum: [...values] }
 }
+
+/** An enum with texts and numbers has always had the type of the texts. */
+const createEnumOfType = (values: (string | number)[]): Schema => ({
+  type: values.every(value => typeof value === 'number') ? 'number' : 'string',
+  enum: values,
+})
+
+/**
+ * An object whose keys are not known.
+ * @param values Schema of every value, or `true` if they can be anything.
+ */
+const createDictionary = (values: Schema | true): Schema => ({
+  type: 'object',
+  properties: {},
+  additionalProperties: values,
+})
 
 /**
  * Whether the schema already accepts the value. A format other than the one of
@@ -148,17 +165,21 @@ function join(alternatives: Schema[]): Schema {
   return { anyOf: alternatives }
 }
 
+/** The same schema, but it also accepts `null`. */
 function addNull(schema: Schema): Schema {
   if (schema.$ref) return { anyOf: [schema, createNull()] }
   if (schema.anyOf) return { anyOf: [...schema.anyOf, createNull()] }
 
-  schema.type = [...typesOf(schema), jsPrimitives.null.value]
-  if (schema.enum) schema.enum.push(null)
-  return schema
+  const nullable: Schema = {
+    ...schema,
+    type: [...typesOf(schema), jsPrimitives.null.value],
+  }
+  if (schema.enum) nullable.enum = [...schema.enum, null]
+  return nullable
 }
 
 /** The schema of a union, `null` included, from the ones of its members. */
-export function combine(alternatives: readonly Schema[]): Schema {
+function combine(alternatives: readonly Schema[]): Schema {
   const others = simplify(alternatives.filter(schema => !isNull(schema)))
   const isNullable = alternatives.some(isNull)
   if (others.length === 0) {
@@ -173,7 +194,7 @@ export function combine(alternatives: readonly Schema[]): Schema {
  * The schema of an array. Its items have never had the format of the numbers,
  * the dates and the big integers.
  */
-export function createArray(alternatives: readonly Schema[]): Schema {
+function createArray(alternatives: readonly Schema[]): Schema {
   const [item, ...others] = alternatives
   if (item && others.length === 0 && !item.enum && !item.properties) {
     if (hasOnly(item, 'type', 'format', 'additionalProperties')) {
@@ -189,12 +210,40 @@ export function createArray(alternatives: readonly Schema[]): Schema {
 }
 
 /** The same as `combine`, but the numbers have no format. */
-export const combineItems = (alternatives: readonly Schema[]): Schema =>
+const combineItems = (alternatives: readonly Schema[]): Schema =>
   combine(
     alternatives.map(schema =>
       isPlainNumber(schema) ? { type: schema.type } : schema
     )
   )
+
+/** The schemas that an element of a tuple may have, and if it has to be there. */
+interface TupleElement {
+  readonly alternatives: Schema[]
+  readonly isOptional: boolean
+  readonly isRest: boolean
+}
+
+/** The schema of an array whose elements have a type for each position. */
+function createTuple(elements: readonly TupleElement[]): Schema {
+  const rest = elements.findIndex(({ isRest }) => isRest)
+  const fixed = rest === -1 ? elements : elements.slice(0, rest)
+  const schema: Schema = { type: 'array' }
+  if (fixed.length > 0) {
+    schema.prefixItems = fixed.map(({ alternatives }) => combine(alternatives))
+  }
+  if (rest !== -1) {
+    // The elements after the rest have no fixed position
+    schema.items = combineItems(
+      elements.slice(rest).flatMap(({ alternatives }) => alternatives)
+    )
+  }
+  schema.minItems = elements.filter(
+    ({ isOptional, isRest }) => !isOptional && !isRest
+  ).length
+  if (rest === -1) schema.maxItems = elements.length
+  return schema
+}
 
 const isArray = (schema: Schema): boolean =>
   typesOf(schema).includes(jsPrimitives.Array.value) &&
@@ -208,7 +257,7 @@ const allowsNull = (schema: Schema): boolean =>
  * The schemas that a decorator of the elements applies to: the ones inside the
  * arrays, however deep they are, or the schema itself if it may be another thing.
  */
-export function getElementSchemas(schema: Schema): Schema[] {
+function getElementSchemas(schema: Schema): Schema[] {
   const alternatives: Schema[] = (schema.anyOf ?? []).filter(
     (item: Schema) => !isNull(item)
   )
@@ -225,7 +274,7 @@ export function getElementSchemas(schema: Schema): Schema[] {
  * The same for a decorator with `each: true`. In a union, class-validator checks
  * the elements of the arrays and also the values that are not an array.
  */
-export function getSchemasOfEach(schema: Schema): Schema[] {
+function getSchemasOfEach(schema: Schema): Schema[] {
   const alternatives: Schema[] = schema.anyOf ?? []
   return alternatives.some(isArray)
     ? alternatives.filter(item => !isNull(item)).flatMap(getElementSchemas)
@@ -246,7 +295,7 @@ const withNull = (type: string, isNullable: boolean): string | string[] =>
  * Keeps only the part of a union that a decorator requires. The type of
  * anything else does not change, and `null` is never removed.
  */
-export function narrow(schema: Schema, type: string): void {
+function narrow(schema: Schema, type: string): void {
   if (!isUnion(schema)) return
 
   const isNullable = allowsNull(schema)
@@ -280,7 +329,7 @@ export function narrow(schema: Schema, type: string): void {
 }
 
 /** Sets the type that a decorator requires. It never removes `null`. */
-export function setType(schema: Schema, type: string, format?: string): void {
+function setType(schema: Schema, type: string, format?: string): void {
   narrow(schema, type)
   // Each of the alternatives that remain already has the type
   if (schema.anyOf) return
@@ -289,7 +338,7 @@ export function setType(schema: Schema, type: string, format?: string): void {
 }
 
 /** Joins the alternatives that the decorators have made equal. */
-export function joinEqual(schema: Schema): void {
+function joinEqual(schema: Schema): void {
   if (!schema.anyOf) return
   const { anyOf, ...rest } = schema
   const alternatives = new Map<string, Schema>(
@@ -308,21 +357,42 @@ export function joinEqual(schema: Schema): void {
 }
 
 /** Sets the values that a decorator allows. It never removes `null`. */
-export function setValues(
-  schema: Schema,
-  values: readonly LiteralValue[]
-): void {
+function setValues(schema: Schema, values: readonly LiteralValue[]): void {
   schema.enum = allowsNull(schema) ? [...values, null] : [...values]
 }
 
-/** Replaces the type with the one of the values of an enum. */
-export function setEnum(schema: Schema, values: readonly LiteralValue[]): void {
+/**
+ * Makes a schema only accept the values of an enum: it sets their type and the
+ * list, and removes what described an object.
+ */
+function setEnum(schema: Schema, values: readonly LiteralValue[]): void {
   const [type, ...others] = new Set(values.map(value => typeof value))
   setType(schema, type && others.length === 0 ? type : 'string')
   setValues(schema, values)
 
-  // Clean up object-type leftovers when enum is applied
   delete schema.properties
   delete schema.required
   delete schema.additionalProperties
+}
+
+export {
+  combine,
+  createArray,
+  createDictionary,
+  createEnum,
+  createEnumOfType,
+  createGenericObject,
+  createPrimitive,
+  createReference,
+  createTuple,
+  getElementSchemas,
+  getSchemasOfEach,
+  joinEqual,
+  narrow,
+  setEnum,
+  setType,
+  setValues,
+  type LiteralValue,
+  type Schema,
+  type TupleElement,
 }
