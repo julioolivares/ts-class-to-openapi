@@ -118,7 +118,12 @@ export function loadProject(api: API, config: ProjectConfig): Project {
   }
 
   return {
-    checker: new CachedChecker(api, project.checker),
+    checker: new CachedChecker(
+      api,
+      project.checker,
+      // `strict` is enabled by default since TypeScript 6
+      compilerOptions.strictNullChecks ?? compilerOptions.strict ?? true
+    ),
     sources: new SourceIndex(program, config),
   }
 }

@@ -48,7 +48,7 @@ describe('Decorated Classes with class-validator', () => {
     assert.strictEqual(schema.properties.age.minimum, 18)
     assert.strictEqual(schema.properties.age.maximum, 120)
 
-    assert.strictEqual(schema.properties.id.minimum, 0)
+    assert.strictEqual(schema.properties.id.exclusiveMinimum, 0)
 
     assert.strictEqual(schema.properties.name.minLength, 2)
     assert.strictEqual(schema.properties.name.maxLength, 50)
@@ -75,7 +75,7 @@ describe('Decorated Classes with class-validator', () => {
     assert.strictEqual(schema.type, 'object')
     assert.ok(schema.properties)
 
-    assert.strictEqual(schema.properties.id.minimum, 0)
+    assert.strictEqual(schema.properties.id.exclusiveMinimum, 0)
     assert.strictEqual(schema.properties.price.minimum, 0)
 
     // Check string length constraints

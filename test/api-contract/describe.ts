@@ -12,10 +12,11 @@
  *   npx prettier --write 1.6.0.json
  *
  * It is what the clients in production receive, so a test that fails is not a
- * reason to generate it again. It may only be done to add classes to those
- * folders, always with the published 1.6.0 and without changes in the classes
- * that were already there, or when a new major version changes the results on
- * purpose.
+ * reason to generate it again. The differences that a minor version makes on
+ * purpose are declared in `intended-changes.ts`, and the reference stays as it
+ * is. It may only be generated again to add classes to those folders, always
+ * with the published 1.6.0 and without changes in the classes that were already
+ * there, or when a new major version changes the results on purpose.
  */
 import { readdirSync, readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'

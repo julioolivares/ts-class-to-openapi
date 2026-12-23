@@ -63,6 +63,9 @@ const jsPrimitives = {
   String: { type: 'String', value: 'string' },
   Any: { type: 'Any', value: 'string' },
   Unknown: { type: 'Unknown', value: 'string' },
+  // On purpose: most numbers of a class without decorators are identifiers, and
+  // the examples made from the schema must not show decimals. @IsNumber() asks
+  // for them.
   Number: { type: 'Number', value: 'number', format: 'integer' },
   Boolean: { type: 'Boolean', value: 'boolean' },
   Symbol: { type: 'Symbol', value: 'string' },
@@ -84,7 +87,7 @@ const validatorDecorators = {
   MinLength: { name: 'MinLength', type: 'string' },
   MaxLength: { name: 'MaxLength', type: 'string' },
   IsInt: { name: 'IsInt', type: 'integer', format: 'int32' },
-  IsNumber: { name: 'IsNumber', type: 'integer', format: 'integer' },
+  IsNumber: { name: 'IsNumber', type: 'number', format: 'double' },
   IsString: { name: 'IsString', type: 'string', format: 'string' },
   IsPositive: { name: 'IsPositive', type: 'integer' },
   IsDate: { name: 'IsDate', type: 'string', format: 'date-time' },
@@ -101,6 +104,10 @@ const validatorDecorators = {
   IsEnum: { name: 'IsEnum', type: 'string' },
   IsIn: { name: 'IsIn' },
   IsNotIn: { name: 'IsNotIn' },
+  Matches: { name: 'Matches' },
+  IsUrl: { name: 'IsUrl', type: 'string', format: 'uri' },
+  IsUUID: { name: 'IsUUID', type: 'string', format: 'uuid' },
+  IsDateString: { name: 'IsDateString', type: 'string', format: 'date-time' },
 }
 
 const tsUtilityTypes = {

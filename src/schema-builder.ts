@@ -1,48 +1,65 @@
 import * as ts from './compiler/index.js'
-import type {
-  DecoratorInfo,
-  Property,
-  PropertyInfo,
-  SchemaType,
-} from './types.js'
+import { ConstantReader, isNothing } from './constant-reader.js'
+import {
+  createReference,
+  getElementSchemas,
+  getSchemasOfEach,
+  joinEqual,
+  narrow,
+  setEnum,
+  setType,
+  setValues,
+} from './schemas.js'
+import type { LiteralValue, Schema } from './schemas.js'
+import {
+  KEYWORD_TYPE_NAMES,
+  NO_TYPE_ARGUMENTS,
+  TypeSchemas,
+} from './type-schemas.js'
+import type { TypeArgument, TypeArguments, TypeScope } from './type-schemas.js'
+import type { DecoratorInfo, PropertyInfo, SchemaType } from './types.js'
 import { constants } from './transformer.fixtures.js'
 
-/** Types whose name and meaning are fixed, so the checker is not needed. */
-const KEYWORD_TYPE_NAMES: ReadonlyMap<ts.SyntaxKind, string> = new Map([
-  [ts.SyntaxKind.StringKeyword, 'string'],
-  [ts.SyntaxKind.NumberKeyword, 'number'],
-  [ts.SyntaxKind.BooleanKeyword, 'boolean'],
-  [ts.SyntaxKind.AnyKeyword, 'any'],
-  [ts.SyntaxKind.UnknownKeyword, 'unknown'],
-  [ts.SyntaxKind.BigIntKeyword, 'bigint'],
-  [ts.SyntaxKind.SymbolKeyword, 'symbol'],
-  [ts.SyntaxKind.ObjectKeyword, 'object'],
+const { validatorDecorators } = constants
+
+/** What a value is according to a decorator, whatever its type is. */
+const TYPES_BY_DECORATOR: ReadonlyMap<
+  string,
+  { readonly type: string; readonly format?: string }
+> = new Map(
+  [
+    // Its format is not part of the schema
+    { ...validatorDecorators.IsString, format: '' },
+    { ...validatorDecorators.IsBoolean, format: '' },
+    validatorDecorators.IsInt,
+    validatorDecorators.IsNumber,
+    validatorDecorators.IsDate,
+    validatorDecorators.IsDateString,
+    validatorDecorators.IsUrl,
+    validatorDecorators.IsUUID,
+  ].map(decorator => [decorator.name, decorator])
+)
+
+/** Keywords that take the value of an argument, in the order of the arguments. */
+const KEYWORDS_BY_DECORATOR: ReadonlyMap<string, readonly string[]> = new Map([
+  [validatorDecorators.Min.name, ['minimum']],
+  [validatorDecorators.Max.name, ['maximum']],
+  [validatorDecorators.MinLength.name, ['minLength']],
+  [validatorDecorators.MaxLength.name, ['maxLength']],
+  [validatorDecorators.Length.name, ['minLength', 'maxLength']],
+  [validatorDecorators.ArrayMinSize.name, ['minItems']],
+  [validatorDecorators.ArrayMaxSize.name, ['maxItems']],
 ])
 
-const PRIMITIVE_TYPE_NAMES: ReadonlySet<string> = new Set(
-  [
-    constants.jsPrimitives.String.type,
-    constants.jsPrimitives.Number.type,
-    constants.jsPrimitives.Boolean.type,
-    constants.jsPrimitives.Date.type,
-    constants.jsPrimitives.Buffer.type,
-    constants.jsPrimitives.Uint8Array.type,
-    constants.jsPrimitives.File.type,
-    constants.jsPrimitives.UploadFile.type,
-    constants.jsPrimitives.UploadFileDto.type,
-    constants.jsPrimitives.BigInt.type,
-    constants.jsPrimitives.Symbol.type,
-    constants.jsPrimitives.null.type,
-    constants.jsPrimitives.Object.type,
-    constants.jsPrimitives.Array.type,
-    constants.jsPrimitives.Any.type,
-    constants.jsPrimitives.Unknown.type,
-  ].flatMap(type => [type.toLowerCase(), `${type.toLowerCase()}[]`])
-)
+/**
+ * Flags that do not change which texts a regular expression accepts. With `v`,
+ * the brackets have another syntax, as in `[a-z--b]`.
+ */
+const HARMLESS_FLAGS = /^[dgu]*$/
 
 interface TransformCallIndex {
   /** Type arguments of the `transform(Foo<Bar>)` calls, by class name. */
-  readonly typeArguments: Map<string, Map<string, string>>
+  readonly typeArguments: Map<string, TypeArguments>
   /** Names of the classes used in a non generic `transform(Foo)` call. */
   readonly nonGeneric: Set<string>
 }
@@ -58,27 +75,36 @@ export class SchemaBuilder {
 
   private readonly sources: ts.SourceIndex
 
+  private readonly types: TypeSchemas
+
+  private readonly constants: ConstantReader
+
   private readonly prefetchedFiles = new Set<ts.SourceFile>()
 
   private readonly classProperties = new Map<
     ts.ClassDeclaration,
-    PropertyInfo[]
+    readonly PropertyInfo[]
   >()
 
-  private readonly enumValues = new Map<ts.Symbol, (string | number)[]>()
+  /** Decorators whose arguments could not be read, to say it only once. */
+  private readonly unreadable = new Set<ts.Node>()
 
   private transformCalls: TransformCallIndex | undefined
 
   constructor({ checker, sources }: ts.Project) {
     this.checker = checker
     this.sources = sources
+    this.constants = new ConstantReader(checker)
+    this.types = new TypeSchemas(checker, sources, (...args) =>
+      this.getSchemaFromClass(...args)
+    )
   }
 
   private getPropertiesByClassDeclaration(
     classNode: ts.ClassDeclaration,
     visitedDeclarations: Set<ts.ClassDeclaration> = new Set<ts.ClassDeclaration>(),
-    genericTypeMap: Map<string, string> = new Map()
-  ): PropertyInfo[] {
+    genericTypeMap: TypeArguments = NO_TYPE_ARGUMENTS
+  ): readonly PropertyInfo[] {
     if (visitedDeclarations.has(classNode)) {
       return [] as PropertyInfo[]
     }
@@ -101,8 +127,8 @@ export class SchemaBuilder {
         heritageClause.token === ts.SyntaxKind.ExtendsKeyword
       ) {
         const type = heritageClause.types[0]
-        let properties: PropertyInfo[] = []
-        let baseProperties: PropertyInfo[] = []
+        let properties: readonly PropertyInfo[] = []
+        let baseProperties: readonly PropertyInfo[] = []
 
         if (!type || !ts.isExpressionWithTypeArguments(type)) {
           return [] as PropertyInfo[]
@@ -125,25 +151,14 @@ export class SchemaBuilder {
           : ts.findClassDeclaration(realSymbol)
 
         if (declaration) {
-          const newGenericTypeMap = new Map<string, string>()
-
-          if (declaration.typeParameters && type.typeArguments) {
-            declaration.typeParameters.forEach((param, index) => {
-              const arg = type.typeArguments![index]
-              if (arg) {
-                const resolvedArg = this.getTypeNodeToString(
-                  arg,
-                  genericTypeMap
-                )
-                newGenericTypeMap.set(param.name.text, resolvedArg)
-              }
-            })
-          }
-
           baseProperties = this.getPropertiesByClassDeclaration(
             declaration,
             visitedDeclarations,
-            newGenericTypeMap
+            this.createTypeArguments(
+              declaration,
+              type.typeArguments,
+              genericTypeMap
+            )
           )
         }
 
@@ -172,8 +187,8 @@ export class SchemaBuilder {
   private getPropertiesByClassMembers(
     members: ts.NodeArray<ts.ClassElement>,
     parentClassNode: ts.ClassDeclaration,
-    genericTypeMap: Map<string, string> = new Map()
-  ): PropertyInfo[] {
+    genericTypeMap: TypeArguments = NO_TYPE_ARGUMENTS
+  ): readonly PropertyInfo[] {
     if (genericTypeMap.size > 0) {
       return this.analyzeClassMembers(members, parentClassNode, genericTypeMap)
     }
@@ -187,110 +202,27 @@ export class SchemaBuilder {
       )
       this.classProperties.set(parentClassNode, properties)
     }
-
-    // applyDecorators() writes isOptional, so every caller needs its own copy
-    return properties.map(property => ({ ...property }))
+    return properties
   }
 
   private analyzeClassMembers(
     members: ts.NodeArray<ts.ClassElement>,
     parentClassNode: ts.ClassDeclaration,
-    genericTypeMap: Map<string, string>
+    genericTypeMap: TypeArguments
   ): PropertyInfo[] {
-    const properties: PropertyInfo[] = []
-
     this.prefetchTypes(parentClassNode)
 
-    for (const member of members) {
-      if (
-        ts.isPropertyDeclaration(member) &&
-        (ts.isIdentifier(member.name) || ts.isStringLiteral(member.name))
-      ) {
-        // Skip static, private, and protected properties
-        if (member.modifiers) {
-          const hasExcludedModifier = member.modifiers.some(
-            m =>
-              // m.kind === ts.SyntaxKind.StaticKeyword ||
-              m.kind === ts.SyntaxKind.PrivateKeyword ||
-              m.kind === ts.SyntaxKind.ProtectedKeyword
-          )
-          if (hasExcludedModifier) continue
-        }
-
-        const propertyName = member.name.text
-        const type = this.getPropertyType(member, genericTypeMap)
-        const decorators = this.extractDecorators(member)
-        const isOptional =
-          member.postfixToken?.kind === ts.SyntaxKind.QuestionToken
-        const isEnum = this.isEnum(member)
-        const isPrimitive = this.isPrimitiveType(type) || isEnum
-        const isClassType = !isPrimitive && this.isClassType(member)
-        // Being generic only changes the schema of a property that is neither
-        // primitive nor a class, and whose resolved name belongs to a known class
-        const genericClass =
-          isPrimitive || isClassType
-            ? undefined
-            : this.sources.findClasses(type.replace(/\[\]$/, '').trim())[0]
-                ?.node
-        const isGeneric =
-          genericClass !== undefined && this.isPropertyTypeGeneric(member)
-        const isArray = this.isArrayProperty(member)
-        const isTypeLiteral = this.isTypeLiteral(member)
-        const comment = this.getJsComment(member)
-
-        const property: PropertyInfo = {
-          name: propertyName,
-          type,
-          decorators,
-          isOptional,
-          isGeneric,
-          originalProperty: member,
-          isPrimitive,
-          isClassType,
-          isArray,
-          isEnum,
-          isRef: false,
-          isTypeLiteral: isTypeLiteral,
-          genericClassReference: isGeneric ? genericClass : undefined,
-          jsComment: comment,
-        }
-
-        // Check for self-referencing properties to mark as $ref
-        if (
-          property.isClassType &&
-          parentClassNode.name &&
-          this.getDeclarationProperty(property) === parentClassNode
-        ) {
-          property.isRef = true
-        }
-
-        if (
-          property.isTypeLiteral &&
-          property.originalProperty.type !== undefined &&
-          ts.isTypeReferenceNode(property.originalProperty.type) &&
-          property.originalProperty.type.typeArguments?.length === 1
-        ) {
-          const typeArguments = property.originalProperty.type.typeArguments
-
-          if (typeArguments && typeArguments[0]) {
-            const firstTypeArg = typeArguments[0]
-
-            if (ts.isTypeReferenceNode(firstTypeArg)) {
-              const type = this.checker.getTypeAtLocation(firstTypeArg)
-              const classDeclaration = ts.findClassDeclaration(type.getSymbol())
-
-              if (classDeclaration) {
-                property.typeLiteralClassReference = classDeclaration
-              }
-            }
-          }
-        }
-
-        properties.push(property)
-      }
-    }
-
-    return properties
+    return members.flatMap(getDeclaredProperties).map(declaration => ({
+      name: declaration.name.text,
+      declaration,
+      typeArguments: genericTypeMap,
+      owner: parentClassNode,
+      decorators: this.extractDecorators(declaration),
+      isOptional: ts.isParameterDeclaration(declaration)
+        ? !!declaration.questionToken
+        : declaration.postfixToken?.kind === ts.SyntaxKind.QuestionToken,
+      jsComment: ts.getJsDocText(declaration),
+    }))
   }
 
   /**
@@ -310,83 +242,46 @@ export class SchemaBuilder {
         .forEach(node => classes.add(node))
     }
 
-    const nodes: ts.Node[] = []
-
-    const addTypeNode = (typeNode: ts.TypeNode): void => {
-      if (KEYWORD_TYPE_NAMES.has(typeNode.kind)) return
-      if (ts.isArrayTypeNode(typeNode)) {
-        addTypeNode(typeNode.elementType)
-        return
-      }
-      nodes.push(typeNode)
-      if (ts.isUnionTypeNode(typeNode)) {
-        typeNode.types.forEach(addTypeNode)
-      } else if (
-        ts.isTypeReferenceNode(typeNode) &&
-        typeNode.typeArguments?.[0]
-      ) {
-        addTypeNode(typeNode.typeArguments[0])
-      }
-    }
-
-    const addDecoratorArgument = (modifier: ts.Node): void => {
-      if (
-        !ts.isDecorator(modifier) ||
-        !ts.isCallExpression(modifier.expression) ||
-        this.getDecoratorName(modifier.expression) !==
-          constants.validatorDecorators.IsEnum.name
-      ) {
-        return
-      }
-      const argument = modifier.expression.arguments[0]
-      if (argument && !ts.isArrayLiteralExpression(argument)) {
-        nodes.push(argument)
-      }
-    }
-
-    for (const { members } of classes) {
-      for (const member of members) {
-        if (!ts.isPropertyDeclaration(member)) continue
-        if (member.type) addTypeNode(member.type)
-        member.modifiers?.forEach(addDecoratorArgument)
-      }
-    }
-
-    this.checker.prefetchTypes(nodes)
+    const declarations = [...classes].flatMap(({ members }) =>
+      members.flatMap(getDeclaredProperties)
+    )
+    this.types.prefetch(
+      declarations.map(node => ({ node, type: node.type })),
+      declarations
+        .flatMap(declaration => this.extractDecorators(declaration))
+        .flatMap(getArgumentsWithType)
+    )
   }
 
   /**
-   * Retrieves the JSDoc comment associated with a property declaration.
-   * @param {ts.PropertyDeclaration} member
-   * @returns {string|undefined}
+   * What the type parameters of a class mean.
+   * @param nodes The type arguments, as they are written.
+   * @param scope What the type parameters inside them mean.
    */
-  private getJsComment(member: ts.PropertyDeclaration): string | undefined {
-    const jsDocComments = ts
-      .getJSDocCommentsAndTags(member)
-      .filter(node => ts.isJSDoc(node))
-      .map(doc => ts.getTextOfJSDocComment(doc.comment)?.trim())
-      .filter((text): text is string => !!text)
-
-    if (jsDocComments.length > 0) {
-      return jsDocComments.join('\n')
-    }
-  }
-
-  private getPropertyType(
-    property: ts.PropertyDeclaration,
-    genericTypeMap: Map<string, string> = new Map()
-  ): string {
-    if (property.type) {
-      return this.getTypeNodeToString(property.type, genericTypeMap)
-    }
-
-    const type = this.checker.getTypeAtLocation(property)
-    return this.checker.typeToString(type)
+  private createTypeArguments(
+    { typeParameters }: ts.ClassDeclaration,
+    nodes: readonly (ts.TypeNode | undefined)[] = [],
+    scope: TypeArguments = NO_TYPE_ARGUMENTS
+  ): TypeArguments {
+    // Without the text of a type there is no text of what mentions it
+    const hasText = [...scope.values()].every(({ text }) => text !== undefined)
+    return new Map(
+      (typeParameters ?? []).flatMap(({ name }, index) => {
+        const node = nodes[index]
+        if (!node) return []
+        const argument: TypeArgument = {
+          meaning: { node },
+          typeArguments: scope,
+          text: hasText ? this.getTypeNodeToString(node, scope) : undefined,
+        }
+        return [[name.text, argument] as const]
+      })
+    )
   }
 
   private getTypeNodeToString(
     typeNode: ts.TypeNode,
-    genericTypeMap: Map<string, string> = new Map()
+    genericTypeMap: TypeArguments = NO_TYPE_ARGUMENTS
   ): string {
     if (ts.isTypeReferenceNode(typeNode)) {
       // Resolve qualified names like `mod.ClassName` — use only the rightmost identifier
@@ -399,9 +294,8 @@ export class SchemaBuilder {
         typeName = typeNode.typeName.right.text
       }
 
-      if (genericTypeMap.has(typeName)) {
-        return genericTypeMap.get(typeName)!
-      }
+      const argument = genericTypeMap.get(typeName)?.text
+      if (argument !== undefined) return argument
 
       if (typeName.toLowerCase() === 'uploadfile') {
         return 'UploadFile'
@@ -471,7 +365,7 @@ export class SchemaBuilder {
         return 'object'
       default: {
         const keyword = KEYWORD_TYPE_NAMES.get(typeNode.kind)
-        if (keyword) return genericTypeMap.get(keyword) ?? keyword
+        if (keyword) return genericTypeMap.get(keyword)?.text ?? keyword
 
         // depending on getText() which can fail on synthetic/detached nodes.
         // access types, type aliases, and other complex nodes reliably without
@@ -480,21 +374,7 @@ export class SchemaBuilder {
         const resolved = this.checker.typeToString(resolvedType)
 
         // Check if this is a generic type parameter we can resolve
-        if (genericTypeMap && genericTypeMap.has(resolved)) {
-          return genericTypeMap.get(resolved)!
-        }
-
-        if (this.isPrimitiveType(resolved)) {
-          return resolved
-        }
-
-        // For non-primitive resolved types, check if it maps to a known type
-        if (resolved === 'Date') return constants.jsPrimitives.Date.type
-        if (resolved === 'Buffer') return constants.jsPrimitives.Buffer.type
-        if (resolved === 'Uint8Array')
-          return constants.jsPrimitives.Uint8Array.type
-
-        return resolved
+        return genericTypeMap.get(resolved)?.text ?? resolved
       }
     }
   }
@@ -527,28 +407,23 @@ export class SchemaBuilder {
     return typeName
   }
 
-  private extractDecorators(member: ts.PropertyDeclaration): DecoratorInfo[] {
-    const decorators: DecoratorInfo[] = []
-
-    if (member.modifiers) {
-      for (const modifier of member.modifiers) {
-        if (
-          ts.isDecorator(modifier) &&
-          ts.isCallExpression(modifier.expression)
-        ) {
-          const decoratorName = this.getDecoratorName(modifier.expression)
-          const args = this.getDecoratorArguments(modifier.expression)
-          decorators.push({ name: decoratorName, arguments: args })
-        } else if (
-          ts.isDecorator(modifier) &&
-          ts.isIdentifier(modifier.expression)
-        ) {
-          decorators.push({ name: modifier.expression.text, arguments: [] })
+  private extractDecorators({
+    modifiers,
+  }: ts.PropertyDeclaration | ts.ParameterDeclaration): DecoratorInfo[] {
+    return (modifiers ?? []).flatMap(modifier => {
+      if (!ts.isDecorator(modifier)) return []
+      const { expression } = modifier
+      if (ts.isCallExpression(expression)) {
+        return {
+          name: this.getDecoratorName(expression),
+          node: modifier,
+          arguments: expression.arguments,
         }
       }
-    }
-
-    return decorators
+      return ts.isIdentifier(expression)
+        ? { name: expression.text, node: modifier, arguments: [] }
+        : []
+    })
   }
 
   private getDecoratorName(callExpression: ts.CallExpression): string {
@@ -560,223 +435,6 @@ export class SchemaBuilder {
       return callExpression.expression.name.text
     }
     return 'unknown'
-  }
-
-  private getDecoratorArguments(callExpression: ts.CallExpression): any[] {
-    return callExpression.arguments.map(arg => {
-      if (ts.isNumericLiteral(arg)) return Number(arg.text)
-      if (ts.isStringLiteral(arg)) return arg.text
-      if (arg.kind === ts.SyntaxKind.TrueKeyword) return true
-      if (arg.kind === ts.SyntaxKind.FalseKeyword) return false
-      return arg
-    })
-  }
-
-  private getSafeDecoratorArgument(arg: any): any {
-    if (arg && typeof arg === 'object' && 'kind' in arg) {
-      const node = arg as ts.Node
-      // Use the type-checker to evaluate constant values safely
-      // instead of getText() which fails on detached/synthetic nodes
-      const type = this.checker.getTypeAtLocation(node)
-      if (type.isNumberLiteralType()) {
-        return type.value
-      }
-      if (type.isStringLiteralType()) {
-        return type.value
-      }
-      // Fallback to typeToString for non-literal resolved types
-      return this.checker.typeToString(type)
-    }
-    return arg
-  }
-
-  private isPropertyTypeGeneric(property: ts.PropertyDeclaration): boolean {
-    if (property.type && this.isGenericTypeFromNode(property.type)) {
-      return true
-    }
-
-    try {
-      const type = this.checker.getTypeAtLocation(property)
-      return this.isGenericTypeFromSymbol(type)
-    } catch (error) {
-      // Without a compiler there is no answer, and the caller starts a new one
-      if (error instanceof ts.CompilerLostError) throw error
-      console.warn('Error analyzing property type for generics:', error)
-      return false
-    }
-  }
-
-  private isGenericTypeFromNode(typeNode: ts.TypeNode): boolean {
-    if (ts.isTypeReferenceNode(typeNode) && typeNode.typeArguments) {
-      return typeNode.typeArguments.length > 0
-    }
-
-    // Check for mapped types (e.g., { [K in keyof T]: T[K] })
-    if (ts.isMappedTypeNode(typeNode)) {
-      return true
-    }
-
-    // Check for conditional types (e.g., T extends U ? X : Y)
-    if (ts.isConditionalTypeNode(typeNode)) {
-      return true
-    }
-
-    // Check for indexed access types (e.g., T[K])
-    if (ts.isIndexedAccessTypeNode(typeNode)) {
-      return true
-    }
-
-    // Check for type operators like keyof, typeof
-    if (ts.isTypeOperatorNode(typeNode)) {
-      return true
-    }
-
-    return false
-  }
-
-  private isGenericTypeFromSymbol(type: ts.Type): boolean {
-    // First check if it's a simple array type - these should NOT be considered generic
-    if (this.isSimpleArrayType(type)) {
-      return false
-    }
-
-    // Check if the type has type parameters
-    if (type.getAliasTypeArguments().length > 0) {
-      return true
-    }
-
-    // Check if it's a type reference with type arguments
-    // But exclude simple arrays which internally use Array<T> representation
-    if (
-      type.flags & ts.TypeFlags.Object &&
-      (type as ts.ObjectType).objectFlags & ts.ObjectFlags.Reference
-    ) {
-      const typeArgs = this.checker.getTypeArguments(type as ts.TypeReference)
-      if (typeArgs.length > 0 && typeArgs[0]?.getSymbol()?.name === 'Array') {
-        const symbol = type.getSymbol()
-        if (symbol && symbol.name === 'Array') {
-          // This is Array<T> - only consider it generic if T itself is a utility type
-          const elementType = typeArgs[0]
-          return elementType ? this.isUtilityTypeFromType(elementType) : false
-        }
-
-        const elementType = typeArgs[0]
-        return elementType ? this.isUtilityTypeFromType(elementType) : false
-      }
-    }
-
-    // Check type flags for generic indicators
-    if (type.flags & ts.TypeFlags.TypeParameter) {
-      return true
-    }
-
-    if (type.flags & ts.TypeFlags.Conditional) {
-      return true
-    }
-
-    if (type.flags & ts.TypeFlags.Index) {
-      return true
-    }
-
-    if (type.flags & ts.TypeFlags.IndexedAccess) {
-      return true
-    }
-
-    // Check if the type symbol indicates a generic type
-    const symbol = type.getSymbol()
-    if (symbol) {
-      for (const handle of symbol.declarations) {
-        if (
-          handle.kind !== ts.SyntaxKind.TypeAliasDeclaration &&
-          handle.kind !== ts.SyntaxKind.InterfaceDeclaration &&
-          handle.kind !== ts.SyntaxKind.ClassDeclaration
-        ) {
-          continue
-        }
-
-        // Type aliases, interfaces and classes declared with type parameters
-        const declaration = handle.resolve()
-        if (
-          declaration &&
-          (ts.isTypeAliasDeclaration(declaration) ||
-            ts.isInterfaceDeclaration(declaration) ||
-            ts.isClassDeclaration(declaration)) &&
-          declaration.typeParameters
-        ) {
-          return true
-        }
-      }
-    }
-
-    return false
-  }
-
-  private isUtilityTypeFromType(type: ts.Type): boolean {
-    const aliasName = type.getAliasSymbol()?.name
-    if (!aliasName) return false
-
-    const utilityTypes = [
-      'Partial',
-      'Required',
-      'Readonly',
-      'Pick',
-      'Omit',
-      'Record',
-      'Exclude',
-      'Extract',
-      'NonNullable',
-    ]
-
-    return utilityTypes.includes(aliasName)
-  }
-
-  private isSimpleArrayType(type: ts.Type): boolean {
-    const symbol = type.getSymbol()
-    if (!symbol || symbol.name !== 'Array') {
-      return false
-    }
-
-    // Check if this is Array<T> where T is a simple, non-generic type
-    if (
-      type.flags & ts.TypeFlags.Object &&
-      (type as ts.ObjectType).objectFlags & ts.ObjectFlags.Reference
-    ) {
-      const typeArgs = this.checker.getTypeArguments(type as ts.TypeReference)
-      if (typeArgs.length === 1) {
-        const elementType = typeArgs[0]!
-
-        // If the element type is a utility type, then this array should be considered generic
-        if (this.isUtilityTypeFromType(elementType)) {
-          return false
-        }
-
-        // If the element type itself has generic parameters, this array is generic
-        if (
-          elementType.flags & ts.TypeFlags.Object &&
-          (elementType as ts.ObjectType).objectFlags & ts.ObjectFlags.Reference
-        ) {
-          const elementTypeArgs = this.checker.getTypeArguments(
-            elementType as ts.TypeReference
-          )
-          if (elementTypeArgs.length > 0) {
-            return false
-          }
-        }
-
-        const elementSymbol = elementType.getSymbol()
-        if (elementSymbol && elementSymbol.name !== 'Array') {
-          return false
-        }
-
-        return true
-      }
-    }
-
-    return false
-  }
-
-  private isPrimitiveType(typeName: string): boolean {
-    return PRIMITIVE_TYPE_NAMES.has(typeName.toLowerCase())
   }
 
   /**
@@ -809,14 +467,9 @@ export class SchemaBuilder {
 
     for (const match of matches) {
       let score = 0
-      for (const member of match.node.members) {
-        if (
-          ts.isPropertyDeclaration(member) &&
-          member.name &&
-          (ts.isIdentifier(member.name) || ts.isStringLiteral(member.name))
-        ) {
-          if (runtimeProps.has(member.name.text)) score++
-        }
+      // The hidden ones too, because they exist when the code runs
+      for (const { name } of match.node.members.flatMap(getAllProperties)) {
+        if (runtimeProps.has(name.text)) score++
       }
       if (score > bestScore) {
         bestScore = score
@@ -868,661 +521,65 @@ export class SchemaBuilder {
     return names
   }
 
-  private isEnum(propertyDeclaration: ts.PropertyDeclaration): boolean {
-    if (!propertyDeclaration.type) {
-      return false
-    }
-
-    let typeNode = propertyDeclaration.type
-
-    if (ts.isArrayTypeNode(typeNode)) {
-      typeNode = typeNode.elementType
-    }
-
-    // Handle nullable enums: unwrap union types like `Status | null`
-    if (ts.isUnionTypeNode(typeNode)) {
-      const nonNullTypes = typeNode.types.filter(
-        t =>
-          t.kind !== ts.SyntaxKind.NullKeyword &&
-          t.kind !== ts.SyntaxKind.UndefinedKeyword
-      )
-      if (nonNullTypes.length === 1 && nonNullTypes[0]) {
-        typeNode = nonNullTypes[0]
-      }
-    }
-
-    if (ts.isTypeReferenceNode(typeNode)) {
-      const type = this.checker.getTypeAtLocation(typeNode)
-      return !!(type.flags & ts.TypeFlags.EnumLike)
-    }
-
-    return false
-  }
-
-  /**
-   * Resolves a type node to its underlying symbol via the type-checker.
-   * For type references with type arguments (e.g., PayloadEntity<Person>),
-   * it checks the first type argument for a class declaration first.
-   * Returns the ts.Symbol or undefined.
-   */
-  private resolveClassSymbolFromTypeNode(
-    typeNode: ts.TypeNode
-  ): ts.Symbol | undefined {
-    // Priority: if this is a generic wrapper (PayloadEntity<Person>), resolve the inner class
-    if (
-      ts.isTypeReferenceNode(typeNode) &&
-      typeNode.typeArguments &&
-      typeNode.typeArguments.length > 0
-    ) {
-      const firstTypeArg = typeNode.typeArguments[0]
-      if (firstTypeArg && !KEYWORD_TYPE_NAMES.has(firstTypeArg.kind)) {
-        const argType = this.checker.getTypeAtLocation(firstTypeArg)
-        const argSymbol = argType.getSymbol()
-        if (argSymbol && ts.hasClassDeclaration(argSymbol)) return argSymbol
-      }
-    }
-
-    // Keyword types (string, number, any...) have no symbol
-    if (KEYWORD_TYPE_NAMES.has(typeNode.kind)) return undefined
-
-    // Fallback: resolve the type node directly
-    const type = this.checker.getTypeAtLocation(typeNode)
-    return type.getSymbol() ?? undefined
-  }
-
-  /**
-   * Resolves the element type node from an array property declaration.
-   * Handles both `T[]` and `Array<T>` syntax.
-   */
-  private resolveArrayElementTypeNode(
-    propertyDeclaration: ts.PropertyDeclaration
-  ): ts.TypeNode | undefined {
-    if (!propertyDeclaration.type) return undefined
-
-    if (ts.isArrayTypeNode(propertyDeclaration.type)) {
-      return propertyDeclaration.type.elementType
-    }
-    if (
-      ts.isTypeReferenceNode(propertyDeclaration.type) &&
-      propertyDeclaration.type.typeArguments?.[0]
-    ) {
-      return propertyDeclaration.type.typeArguments[0]
-    }
-    return undefined
-  }
-
-  private isClassType(propertyDeclaration: ts.PropertyDeclaration): boolean {
-    if (!propertyDeclaration.type) {
-      return false
-    }
-
-    // Determine the type node to resolve — for arrays, use the element type
-    const typeNode = this.isArrayProperty(propertyDeclaration)
-      ? this.resolveArrayElementTypeNode(propertyDeclaration)
-      : propertyDeclaration.type
-
-    if (!typeNode) return false
-
-    const symbol = this.resolveClassSymbolFromTypeNode(typeNode)
-    return !!symbol && ts.hasClassDeclaration(symbol)
-  }
-
-  private getDeclarationProperty(
-    property: PropertyInfo
-  ): ts.Declaration | undefined {
-    if (!property.originalProperty.type) {
-      return undefined
-    }
-
-    // Determine the type node to resolve — for arrays, use the element type
-    const typeNode = ts.isArrayTypeNode(property.originalProperty.type)
-      ? property.originalProperty.type.elementType
-      : property.originalProperty.type
-
-    const symbol = this.resolveClassSymbolFromTypeNode(typeNode)
-
-    return ts.findClassDeclaration(symbol) ?? symbol?.declarations[0]?.resolve()
-  }
-
-  private isArrayProperty(
-    propertyDeclaration: ts.PropertyDeclaration
-  ): boolean {
-    if (!propertyDeclaration.type) {
-      return false
-    }
-
-    if (ts.isArrayTypeNode(propertyDeclaration.type)) {
-      return true
-    }
-
-    // Also handle Array<T> generic syntax
-    if (
-      ts.isTypeReferenceNode(propertyDeclaration.type) &&
-      ts.isIdentifier(propertyDeclaration.type.typeName) &&
-      propertyDeclaration.type.typeName.text === 'Array'
-    ) {
-      return true
-    }
-
-    return false
-  }
-
-  private getSchemaFromProperties({
-    properties,
-    visitedClass,
-    transformedSchema,
-    classDeclaration,
-  }: {
-    properties: PropertyInfo[]
-    visitedClass?: Set<ts.ClassDeclaration>
-    transformedSchema?: Map<string, Property>
-    classDeclaration: ts.ClassDeclaration
-  }): Record<string, Property> {
-    let schema: Record<string, Property> = {}
+  /** Describes an object with the properties, the last ones with each name. */
+  private getSchemaFromProperties(
+    properties: readonly PropertyInfo[],
+    createScope: (property: PropertyInfo) => TypeScope
+  ): Schema {
+    // A property that a subclass declares again replaces the one of its parent
+    const distinct = new Map(properties.map(item => [item.name, item]))
+    const schema: Record<string, Schema> = {}
     const required: string[] = []
 
-    for (const property of properties) {
-      schema[property.name] = this.getSchemaFromProperty({
-        property,
-        visitedClass,
-        transformedSchema,
-        classDeclaration,
-      })
+    for (const [name, property] of distinct) {
+      const { declaration, jsComment } = property
+      const propertySchema = this.types.describe(
+        {
+          node: declaration,
+          type: declaration.type,
+          isOptional: property.isOptional,
+        },
+        createScope(property)
+      )
+      propertySchema.description = jsComment
+      schema[name] = propertySchema
 
-      // this.applyDecorators(property, schema as SchemaType)
-
-      if (!property.isOptional) {
-        required.push(property.name)
-      }
+      if (!this.applyDecorators(property, propertySchema)) required.push(name)
     }
 
     return {
       type: 'object',
       properties: schema,
       required: required.length ? required : undefined,
-    } as SchemaType
-  }
-
-  private getSchemaFromProperty({
-    property,
-    visitedClass,
-    transformedSchema,
-    classDeclaration,
-  }: {
-    property: PropertyInfo
-    visitedClass?: Set<ts.ClassDeclaration> | undefined
-    transformedSchema?: Map<string, Property> | undefined
-    classDeclaration: ts.ClassDeclaration
-  }): Property {
-    let schema: Property = {} as Property
-
-    if (property.isPrimitive) {
-      schema = this.getSchemaFromPrimitive(property)
-    } else if (property.isClassType) {
-      schema = this.buildSchemaFromClass({
-        property,
-        classDeclaration,
-        visitedClass,
-        transformedSchema,
-      })
-    } else if (property.isTypeLiteral && property.typeLiteralClassReference) {
-      schema = this.buildSchemaFromClass({
-        property,
-        classDeclaration: property.typeLiteralClassReference,
-        visitedClass,
-        transformedSchema,
-      })
-    } else if (property.isGeneric) {
-      if (property.genericClassReference) {
-        schema = this.getSchemaFromClass({
-          isArray: property.isArray as boolean,
-          visitedClass,
-          transformedSchema,
-          declaration: property.genericClassReference,
-        })
-      } else {
-        const inner = {
-          type: 'object',
-          properties: {},
-          additionalProperties: true,
-        }
-        schema = property.isArray ? { type: 'array', items: inner } : inner
-      }
-    } else {
-      const inner = {
-        type: 'object',
-        properties: {},
-        additionalProperties: true,
-      }
-      schema = property.isArray ? { type: 'array', items: inner } : inner
     }
-
-    schema.description = property.jsComment
-
-    this.applyDecorators(property, schema as SchemaType)
-
-    return schema
   }
 
-  private buildSchemaFromClass({
-    property,
-    classDeclaration,
-    visitedClass,
-    transformedSchema,
-  }: {
-    property: PropertyInfo
-    classDeclaration: ts.ClassDeclaration
-    visitedClass: Set<ts.ClassDeclaration> | undefined
-    transformedSchema: Map<string, Property> | undefined
-  }) {
-    const declaration = this.getDeclarationProperty(
-      property
-    ) as ts.ClassDeclaration
-    let schema: Property = {} as Property
+  private getSchemaFromClass(
+    declaration: ts.ClassDeclaration,
+    scope: TypeScope,
+    typeArguments?: TypeArguments
+  ): Schema {
+    if (!declaration.name) return { type: 'object' }
 
-    if (property.isRef && classDeclaration.name) {
-      // Self-referencing property, handle as a reference to avoid infinite recursion
-      if (property.isArray) {
-        schema.type = 'array'
-        schema.items = {
-          $ref: `#/components/schemas/${classDeclaration.name.text}`,
-        } as Property
-      } else {
-        schema = {
-          $ref: `#/components/schemas/${classDeclaration.name.text}`,
-        } as Property
-      }
-    } else if (property.isTypeLiteral && property.typeLiteralClassReference) {
-      schema = this.getSchemaFromClass({
-        isArray: property.isArray as boolean,
-        visitedClass,
-        transformedSchema,
-        declaration: property.typeLiteralClassReference,
-      })
-    } else {
-      schema = this.getSchemaFromClass({
-        isArray: property.isArray as boolean,
-        visitedClass,
-        transformedSchema,
+    const { classes } = scope
+    if (classes.has(declaration)) return createReference(declaration.name.text)
+
+    classes.add(declaration)
+    const schema = this.getSchemaFromProperties(
+      this.getPropertiesByClassDeclaration(
         declaration,
+        undefined,
+        typeArguments
+      ),
+      ({ owner, typeArguments }) => ({
+        ...scope,
+        typeArguments,
+        owner,
+        building: declaration,
       })
-    }
-
-    return schema
-  }
-
-  private getSchemaFromClass({
-    transformedSchema = new Map(),
-    visitedClass = new Set(),
-    declaration,
-    isArray,
-  }: {
-    visitedClass?: Set<ts.ClassDeclaration> | undefined
-    transformedSchema?: Map<string, Property> | undefined
-    declaration: ts.Declaration | undefined
-    isArray: boolean
-  }): Property {
-    let schema: Property = { type: 'object' } as Property
-
-    if (
-      !declaration ||
-      !ts.isClassDeclaration(declaration) ||
-      !declaration.name
-    ) {
-      return { type: 'object' }
-    }
-
-    if (visitedClass.has(declaration)) {
-      if (isArray) {
-        schema.type = 'array'
-        schema.items = {
-          $ref: `#/components/schemas/${declaration.name.text}`,
-        } as Property
-      } else {
-        schema = {
-          $ref: `#/components/schemas/${declaration.name.text}`,
-        } as Property
-      }
-
-      return schema
-    }
-
-    visitedClass.add(declaration)
-
-    const properties = this.getPropertiesByClassDeclaration(declaration)
-
-    let transformerProps = this.getSchemaFromProperties({
-      properties,
-      visitedClass,
-      transformedSchema: transformedSchema,
-      classDeclaration: declaration,
-    }) as SchemaType
-
-    if (isArray) {
-      schema.type = 'array'
-      schema.items = {
-        type: transformerProps.type,
-        properties: transformerProps.properties,
-        required: transformerProps.required,
-      }
-    } else {
-      schema.type = transformerProps.type
-      schema.properties = transformerProps.properties
-      schema.required = transformerProps.required
-    }
-
-    transformedSchema.set(declaration.name.text, schema)
-
-    visitedClass.delete(declaration)
-
-    return schema
-  }
-
-  /** Returns the constant values of an enum symbol, in declaration order. */
-  private getEnumMemberValues(enumSymbol: ts.Symbol): (string | number)[] {
-    let values = this.enumValues.get(enumSymbol)
-
-    if (!values) {
-      const members: ts.EnumMember[] = []
-      for (const member of enumSymbol.getExports().values()) {
-        const declaration = member.valueDeclaration?.resolve()
-        if (declaration && ts.isEnumMember(declaration)) {
-          members.push(declaration)
-        }
-      }
-      values = this.checker
-        .getConstantValues(members)
-        .filter(value => value !== undefined)
-      this.enumValues.set(enumSymbol, values)
-    }
-
-    // The array ends up in the schema handed to the caller, so never share it
-    return [...values]
-  }
-
-  private getSchemaFromEnum(property: PropertyInfo): Property | undefined {
-    let typeNode = property.originalProperty.type!
-    if (ts.isArrayTypeNode(typeNode)) {
-      typeNode = typeNode.elementType
-    }
-
-    const enumSymbol = this.checker.getTypeAtLocation(typeNode).getSymbol()
-    if (enumSymbol) {
-      const values = this.getEnumMemberValues(enumSymbol)
-
-      if (values.length > 0) {
-        const propertySchema = { type: 'object' } as Property
-        propertySchema.enum = values
-        const isString = values.every(v => typeof v === 'string')
-        const isNumber = values.every(v => typeof v === 'number')
-
-        if (isString) {
-          propertySchema.type = 'string'
-        } else if (isNumber) {
-          propertySchema.type = 'number'
-        } else {
-          propertySchema.type = 'string'
-        }
-
-        if (property.isArray) {
-          const itemsSchema = { ...propertySchema }
-          propertySchema.type = 'array'
-          propertySchema.items = itemsSchema
-          delete propertySchema.enum
-          return propertySchema
-        } else {
-          return propertySchema
-        }
-      }
-    }
-    return undefined
-  }
-
-  private getSchemaFromPrimitive(property: PropertyInfo): Property {
-    if (property.isEnum) {
-      const enumSchema = this.getSchemaFromEnum(property)
-      if (enumSchema) {
-        return enumSchema
-      }
-    }
-
-    const propertySchema = { type: 'object' } as Property
-
-    // Resolve the base type name via the TS type-checker for safety.
-    // For arrays, resolve the element type node instead of the full property.
-    let baseTypeNode: ts.TypeNode | undefined = property.originalProperty.type
-    if (property.isArray && baseTypeNode) {
-      baseTypeNode =
-        this.resolveArrayElementTypeNode(property.originalProperty) ??
-        baseTypeNode
-    }
-
-    let propertyType = baseTypeNode && KEYWORD_TYPE_NAMES.get(baseTypeNode.kind)
-    if (!propertyType) {
-      const resolvedType = this.checker.getTypeAtLocation(
-        baseTypeNode ?? property.originalProperty
-      )
-
-      if (resolvedType.flags & ts.TypeFlags.TypeParameter) {
-        // Unresolved generic type parameter — the checker can't see through
-        // our runtime genericTypeMap, so fall back to the already-resolved
-        // property.type string (which went through getTypeNodeToString).
-        propertyType = property.type.toLowerCase().replace(/\[\]$/, '').trim()
-      } else {
-        propertyType = this.checker.typeToString(resolvedType).toLowerCase()
-      }
-    }
-
-    let isFile = false
-
-    switch (propertyType) {
-      case constants.jsPrimitives.String.value:
-        propertySchema.type = constants.jsPrimitives.String.value
-        break
-      case constants.jsPrimitives.Number.value:
-        propertySchema.type = constants.jsPrimitives.Number.value
-        propertySchema.format = constants.jsPrimitives.Number.format
-        break
-      case constants.jsPrimitives.BigInt.type.toLocaleLowerCase():
-        propertySchema.type = constants.jsPrimitives.BigInt.value
-        propertySchema.format = constants.jsPrimitives.BigInt.format
-        break
-      case constants.jsPrimitives.Date.type.toLocaleLowerCase():
-        propertySchema.type = constants.jsPrimitives.Date.value
-        propertySchema.format = constants.jsPrimitives.Date.format
-        break
-      case constants.jsPrimitives.Buffer.type.toLocaleLowerCase():
-      case constants.jsPrimitives.Uint8Array.type.toLocaleLowerCase():
-      case constants.jsPrimitives.File.type.toLocaleLowerCase():
-      case constants.jsPrimitives.UploadFile.type.toLocaleLowerCase():
-      case constants.jsPrimitives.UploadFileDto.type.toLocaleLowerCase():
-        propertySchema.type = constants.jsPrimitives.UploadFile.value
-        propertySchema.format = constants.jsPrimitives.UploadFile.format
-        isFile = true
-        break
-      case constants.jsPrimitives.Array.value:
-        propertySchema.type = constants.jsPrimitives.Array.value
-        break
-      case constants.jsPrimitives.Boolean.value:
-        propertySchema.type = constants.jsPrimitives.Boolean.value
-        break
-      case constants.jsPrimitives.Symbol.type.toLocaleLowerCase():
-        propertySchema.type = constants.jsPrimitives.Symbol.value
-        break
-      case constants.jsPrimitives.Object.value:
-      case 'unknown':
-      case 'any':
-        propertySchema.type = constants.jsPrimitives.Object.value
-        ;(propertySchema as Record<string, unknown>).additionalProperties = true
-        break
-      default:
-        propertySchema.type = constants.jsPrimitives.String.value
-    }
-
-    if (property.isArray) {
-      delete propertySchema.format
-      const resolvedItemType = propertySchema.type
-      const itemSchema: Record<string, unknown> = {
-        type: isFile
-          ? constants.jsPrimitives.UploadFile.value
-          : resolvedItemType,
-        format: isFile
-          ? constants.jsPrimitives.UploadFile.format
-          : propertySchema.format,
-      }
-      if ((propertySchema as Record<string, unknown>).additionalProperties) {
-        itemSchema.additionalProperties = true
-        delete (propertySchema as Record<string, unknown>).additionalProperties
-      }
-      propertySchema.type = `array`
-      propertySchema.items = itemSchema
-    }
-
-    return propertySchema
-  }
-
-  private isTypeLiteral(property: ts.PropertyDeclaration): boolean {
-    if (!property.type) return false
-
-    // Only read together with typeLiteralClassReference, which needs exactly one
-    // type argument
-    if (
-      ts.isTypeReferenceNode(property.type) &&
-      property.type.typeArguments?.length === 1
-    ) {
-      const symbol = this.checker.getSymbolAtLocation(property.type.typeName)
-
-      if (symbol) {
-        const typeAlias = symbol.declarations
-          .find(handle => handle.kind === ts.SyntaxKind.TypeAliasDeclaration)
-          ?.resolve()
-
-        if (typeAlias && ts.isTypeAliasDeclaration(typeAlias)) {
-          return this.isLiteralTypeNode(typeAlias.type)
-        }
-      }
-    }
-
-    return false
-  }
-
-  /**
-   *
-   * @param typeNode
-   * @returns boolean - true si el typeNode representa un tipo literal complejo
-   */
-  private isLiteralTypeNode(typeNode: ts.TypeNode): boolean {
-    return (
-      ts.isIntersectionTypeNode(typeNode) || // {} & Omit<T, ...>
-      ts.isUnionTypeNode(typeNode) || // string | number
-      ts.isMappedTypeNode(typeNode) || // { [K in keyof T]: ... }
-      ts.isTypeLiteralNode(typeNode) || // { foo: string }
-      ts.isConditionalTypeNode(typeNode) || // T extends U ? X : Y
-      ts.isIndexedAccessTypeNode(typeNode) || // T['key']
-      ts.isTypeOperatorNode(typeNode) || // keyof T, readonly T
-      ts.isTypeReferenceNode(typeNode) // Omit, Pick, Partial, etc.
     )
-  }
-
-  private applyEnumDecorator(
-    decorator: DecoratorInfo,
-    schema: SchemaType
-  ): void {
-    if (decorator.arguments.length === 0) return
-
-    const arg = decorator.arguments[0]
-
-    if (arg && typeof arg === 'object' && 'kind' in arg) {
-      // Handle inline array literals (e.g., @IsEnum(['admin', 'user', 'moderator']))
-      if (ts.isArrayLiteralExpression(arg as ts.Node)) {
-        const values = this.extractValuesFromArrayLiteral(
-          arg as ts.ArrayLiteralExpression
-        )
-        if (values.length > 0) {
-          this.applyEnumValues(values, schema)
-        }
-        return
-      }
-
-      const type = this.checker.getTypeAtLocation(arg as ts.Node)
-
-      // Handle real TypeScript enums (their symbol exports the enum members)
-      const enumSymbol = type.getSymbol()
-      if (enumSymbol) {
-        const values = this.getEnumMemberValues(enumSymbol)
-
-        if (values.length > 0) {
-          this.applyEnumValues(values, schema)
-          return
-        }
-      }
-
-      // Handle literal object enums (e.g., const UserType = { ADMIN: 'admin', USER: 'user' })
-      const values = this.extractValuesFromObjectLiteral(type)
-      if (values.length > 0) {
-        this.applyEnumValues(values, schema)
-      }
-    }
-  }
-
-  private applyIsInDecorator(
-    decorator: DecoratorInfo,
-    schema: SchemaType
-  ): void {
-    if (decorator.arguments.length === 0) return
-
-    const arg = decorator.arguments[0]
-    if (arg && typeof arg === 'object' && 'kind' in arg) {
-      if (ts.isArrayLiteralExpression(arg as ts.Node)) {
-        const values = this.extractValuesFromArrayLiteral(
-          arg as ts.ArrayLiteralExpression
-        )
-        if (values.length > 0) {
-          schema.enum = values
-        }
-      }
-    }
-  }
-
-  private applyIsNotInDecorator(
-    decorator: DecoratorInfo,
-    schema: SchemaType
-  ): void {
-    if (decorator.arguments.length === 0) return
-
-    const arg = decorator.arguments[0]
-    if (arg && typeof arg === 'object' && 'kind' in arg) {
-      if (ts.isArrayLiteralExpression(arg as ts.Node)) {
-        const values = this.extractValuesFromArrayLiteral(
-          arg as ts.ArrayLiteralExpression
-        )
-        if (values.length > 0) {
-          schema.not = { enum: values }
-        }
-      }
-    }
-  }
-
-  private extractValuesFromArrayLiteral(
-    arrayLiteral: ts.ArrayLiteralExpression
-  ): (string | number)[] {
-    const values: (string | number)[] = []
-
-    for (const element of arrayLiteral.elements) {
-      if (ts.isStringLiteral(element)) {
-        values.push(element.text)
-      } else if (ts.isNumericLiteral(element)) {
-        values.push(Number(element.text))
-      } else if (
-        ts.isPrefixUnaryExpression(element) &&
-        element.operator === ts.SyntaxKind.MinusToken &&
-        ts.isNumericLiteral(element.operand)
-      ) {
-        values.push(-Number(element.operand.text))
-      }
-    }
-
-    return values
+    classes.delete(declaration)
+    return schema
   }
 
   /**
@@ -1610,165 +667,256 @@ export class SchemaBuilder {
     return values
   }
 
-  private applyEnumValues(
-    values: (string | number)[],
-    schema: SchemaType
-  ): void {
-    schema.enum = values
-    const isString = values.every(v => typeof v === 'string')
-    const isNumber = values.every(v => typeof v === 'number')
+  private getEnumDecoratorValues(argument: ts.Node): LiteralValue[] {
+    const type = this.checker.getTypeAtLocation(argument)
 
-    if (isString) {
-      schema.type = 'string'
-    } else if (isNumber) {
-      schema.type = 'number'
-    } else {
-      schema.type = 'string'
-    }
+    // Handle real TypeScript enums (their symbol exports the enum members)
+    const enumSymbol = type.getSymbol()
+    const values = enumSymbol ? this.types.getEnumValues(enumSymbol) : []
 
-    // Clean up object-type leftovers when enum is applied
-    delete schema.properties
-    delete schema.additionalProperties
+    // Handle literal object enums (e.g., const UserType = { ADMIN: 'admin', USER: 'user' })
+    return values.length > 0
+      ? values
+      : this.extractValuesFromObjectLiteral(type)
   }
 
-  private applyDecorators(property: PropertyInfo, schema: SchemaType): void {
-    for (const decorator of property.decorators) {
-      const decoratorName = decorator.name
+  /**
+   * Applies the decorators to the schema of the type, in the order in which they
+   * are written.
+   * @returns Whether the property is optional.
+   */
+  private applyDecorators(property: PropertyInfo, schema: Schema): boolean {
+    let { isOptional } = property
 
-      switch (decoratorName) {
-        case constants.validatorDecorators.IsString.name:
-          if (!property.isArray) {
-            schema.type = constants.validatorDecorators.IsString.type
-          } else if (schema.items) {
-            schema.items.type = constants.validatorDecorators.IsString.type
-          }
+    for (const decorator of property.decorators) {
+      switch (decorator.name) {
+        case validatorDecorators.IsNotEmpty.name:
+          isOptional = false
           break
-        case constants.validatorDecorators.IsInt.name:
-          if (!property.isArray) {
-            schema.type = constants.validatorDecorators.IsInt.type
-            schema.format = constants.validatorDecorators.IsInt.format
-          } else if (schema.items) {
-            schema.items.type = constants.validatorDecorators.IsInt.type
-            schema.items.format = constants.validatorDecorators.IsInt.format
-          }
+        case validatorDecorators.IsOptional.name:
+          isOptional = true
           break
-        case constants.validatorDecorators.IsNumber.name:
-          if (!property.isArray) {
-            schema.type = constants.validatorDecorators.IsNumber.type
-          } else if (schema.items) {
-            schema.items.type = constants.validatorDecorators.IsNumber.type
-          }
+        case validatorDecorators.IsArray.name:
+          setType(schema, validatorDecorators.IsArray.type)
           break
-        case constants.validatorDecorators.IsBoolean.name:
-          if (!property.isArray) {
-            schema.type = constants.validatorDecorators.IsBoolean.type
-          } else if (schema.items) {
-            schema.items.type = constants.validatorDecorators.IsBoolean.type
-          }
-          break
-        case constants.validatorDecorators.IsEmail.name:
-          if (!property.isArray) {
-            schema.format = constants.validatorDecorators.IsEmail.format
-          } else if (schema.items) {
-            schema.items.format = constants.validatorDecorators.IsEmail.format
-          }
-          break
-        case constants.validatorDecorators.IsDate.name:
-          if (!property.isArray) {
-            schema.type = constants.validatorDecorators.IsDate.type
-            schema.format = constants.validatorDecorators.IsDate.format
-          } else if (schema.items) {
-            schema.items.type = constants.validatorDecorators.IsDate.type
-            schema.items.format = constants.validatorDecorators.IsDate.format
-          }
-          break
-        case constants.validatorDecorators.IsNotEmpty.name:
-          property.isOptional = false
-          break
-        case constants.validatorDecorators.IsOptional.name:
-          property.isOptional = true
-          break
-        case constants.validatorDecorators.MinLength.name:
-          schema.minLength = this.getSafeDecoratorArgument(
-            decorator.arguments[0]
-          )
-          break
-        case constants.validatorDecorators.MaxLength.name:
-          schema.maxLength = this.getSafeDecoratorArgument(
-            decorator.arguments[0]
-          )
-          break
-        case constants.validatorDecorators.Length.name:
-          schema.minLength = this.getSafeDecoratorArgument(
-            decorator.arguments[0]
-          )
-          if (decorator.arguments[1]) {
-            schema.maxLength = this.getSafeDecoratorArgument(
-              decorator.arguments[1]
-            )
-          }
-          break
-        case constants.validatorDecorators.Min.name:
-          schema.minimum = this.getSafeDecoratorArgument(decorator.arguments[0])
-          break
-        case constants.validatorDecorators.Max.name:
-          schema.maximum = this.getSafeDecoratorArgument(decorator.arguments[0])
-          break
-        case constants.validatorDecorators.IsPositive.name:
-          schema.minimum = 0
-          break
-        case constants.validatorDecorators.IsArray.name:
-          schema.type = constants.jsPrimitives.Array.value
-          break
-        case constants.validatorDecorators.ArrayNotEmpty.name:
+        case validatorDecorators.ArrayNotEmpty.name:
           schema.minItems = 1
-          property.isOptional = false
+          isOptional = false
           break
-        case constants.validatorDecorators.ArrayMinSize.name:
-          schema.minItems = this.getSafeDecoratorArgument(
-            decorator.arguments[0]
-          )
-          break
-        case constants.validatorDecorators.ArrayMaxSize.name:
-          schema.maxItems = this.getSafeDecoratorArgument(
-            decorator.arguments[0]
-          )
-          break
-        case constants.validatorDecorators.IsEnum.name:
-          if (property.isArray) {
-            if (!schema.items) {
-              schema.type = 'array'
-              schema.items = {} as SchemaType
-            }
-            this.applyEnumDecorator(decorator, schema.items)
-          } else {
-            this.applyEnumDecorator(decorator, schema)
-          }
-          break
-        case constants.validatorDecorators.IsIn.name:
-          if (property.isArray) {
-            if (!schema.items) {
-              schema.type = 'array'
-              schema.items = {} as SchemaType
-            }
-            this.applyIsInDecorator(decorator, schema.items)
-          } else {
-            this.applyIsInDecorator(decorator, schema)
-          }
-          break
-        case constants.validatorDecorators.IsNotIn.name:
-          if (property.isArray) {
-            if (!schema.items) {
-              schema.type = 'array'
-              schema.items = {} as SchemaType
-            }
-            this.applyIsNotInDecorator(decorator, schema.items)
-          } else {
-            this.applyIsNotInDecorator(decorator, schema)
-          }
-          break
+        default:
+          this.applyTypeDecorator(property, decorator, schema)
+          this.applyRuleDecorator(property, decorator, schema)
       }
     }
+    joinEqual(schema)
+
+    return isOptional
+  }
+
+  /** Decorators that say what a value is. In an array, they mean its items. */
+  private applyTypeDecorator(
+    property: PropertyInfo,
+    decorator: DecoratorInfo,
+    schema: Schema
+  ): void {
+    const targets = (): Schema[] =>
+      schema.anyOf && this.isForEach(decorator)
+        ? getSchemasOfEach(schema)
+        : getElementSchemas(schema)
+
+    const required = TYPES_BY_DECORATOR.get(decorator.name)
+    if (required) {
+      targets().forEach(target =>
+        setType(target, required.type, required.format)
+      )
+      return
+    }
+
+    switch (decorator.name) {
+      case validatorDecorators.IsEmail.name: {
+        const { type, format } = validatorDecorators.IsEmail
+        for (const target of targets()) {
+          narrow(target, type)
+          target.format = format
+        }
+        break
+      }
+      case validatorDecorators.IsEnum.name: {
+        const [argument] = decorator.arguments
+        if (!argument) break
+        const values = ts.isArrayLiteralExpression(argument)
+          ? this.readList(property, decorator, 'enum')
+          : this.getEnumDecoratorValues(argument)
+        if (!values?.length) break
+        // The values of an enum type were already there. The position of a key
+        // is part of what the clients receive.
+        const { type } = property.declaration
+        if (!type || !this.types.isEnum(type)) delete schema.enum
+        targets().forEach(target => setEnum(target, values))
+        break
+      }
+      case validatorDecorators.IsIn.name: {
+        const values = this.readList(property, decorator, 'enum')
+        if (values?.length) {
+          targets().forEach(target => setValues(target, values))
+        }
+        break
+      }
+      case validatorDecorators.IsNotIn.name: {
+        const values = this.readList(property, decorator, 'not')
+        if (values?.length) {
+          targets().forEach(target => (target.not = { enum: [...values] }))
+        }
+        break
+      }
+    }
+  }
+
+  /** Decorators that limit a value. They mean the items only with `each`. */
+  private applyRuleDecorator(
+    property: PropertyInfo,
+    decorator: DecoratorInfo,
+    schema: Schema
+  ): void {
+    const { name } = decorator
+    const keywords = KEYWORDS_BY_DECORATOR.get(name)
+    const rules: Schema = {}
+
+    if (keywords) {
+      Object.assign(rules, this.readNumbers(property, decorator, keywords))
+    } else if (name === validatorDecorators.IsPositive.name) {
+      rules.exclusiveMinimum = 0
+    } else if (name === validatorDecorators.Matches.name) {
+      const pattern = this.readPattern(property, decorator)
+      if (pattern !== undefined) rules.pattern = pattern
+    }
+    if (Object.keys(rules).length === 0) return
+
+    const isListRule = keywords?.some(keyword => keyword.endsWith('Items'))
+    const targets =
+      !isListRule && this.isForEach(decorator)
+        ? getSchemasOfEach(schema)
+        : [schema]
+    for (const target of targets) {
+      if (rules.pattern !== undefined && target.pattern !== undefined) {
+        // Every pattern has to match
+        target.allOf = [...(target.allOf ?? []), { ...rules }]
+      } else {
+        Object.assign(target, rules)
+      }
+    }
+  }
+
+  /** Whether the options of a decorator have `each: true`. */
+  private isForEach({ arguments: args }: DecoratorInfo): boolean {
+    const options = args.at(-1)
+    return !!options && this.constants.isEnabled(options, 'each')
+  }
+
+  private readNumbers(
+    property: PropertyInfo,
+    decorator: DecoratorInfo,
+    keywords: readonly string[]
+  ): Record<string, number> {
+    const numbers: Record<string, number> = {}
+    const missing: string[] = []
+
+    keywords.forEach((keyword, index) => {
+      const argument = decorator.arguments[index]
+      // Without a value, as in `@Length(1, undefined, { each: true })`
+      if (
+        !argument ||
+        isNothing(argument) ||
+        ts.isObjectLiteralExpression(argument)
+      ) {
+        return
+      }
+      const value = this.constants.read(argument)
+      if (typeof value === 'number' && Number.isFinite(value)) {
+        numbers[keyword] = value
+      } else {
+        missing.push(keyword)
+      }
+    })
+
+    if (missing.length > 0) this.warnUnreadable(property, decorator, missing)
+    return numbers
+  }
+
+  private readList(
+    property: PropertyInfo,
+    decorator: DecoratorInfo,
+    keyword: string
+  ): LiteralValue[] | undefined {
+    const [argument] = decorator.arguments
+    if (!argument) return undefined
+    const values = this.constants.readList(argument)
+    if (!values) this.warnUnreadable(property, decorator, [keyword])
+    return values
+  }
+
+  private readPattern(
+    property: PropertyInfo,
+    decorator: DecoratorInfo
+  ): string | undefined {
+    const [argument, modifiers] = decorator.arguments
+    if (!argument) return undefined
+    const pattern = this.constants.readPattern(argument)
+    if (!pattern) {
+      this.warnUnreadable(property, decorator, ['pattern'])
+      return undefined
+    }
+
+    // `@Matches('^a', 'i')`. A regular expression ignores these modifiers.
+    const hasModifiers =
+      pattern.flags === undefined &&
+      modifiers &&
+      !isNothing(modifiers) &&
+      !ts.isObjectLiteralExpression(modifiers)
+    const flags = hasModifiers
+      ? this.constants.read(modifiers)
+      : (pattern.flags ?? '')
+    if (typeof flags === 'string' && HARMLESS_FLAGS.test(flags)) {
+      return pattern.source
+    }
+    this.warnOnce(
+      property,
+      decorator,
+      typeof flags === 'string'
+        ? `has the flag "${flags}", which JSON Schema does not support, so ` +
+            '"pattern" is omitted'
+        : 'has flags that cannot be read from the source, so "pattern" is ' +
+            'omitted'
+    )
+    return undefined
+  }
+
+  private warnUnreadable(
+    property: PropertyInfo,
+    decorator: DecoratorInfo,
+    keywords: readonly string[]
+  ): void {
+    const names = keywords.map(keyword => `"${keyword}"`).join(' and ')
+    this.warnOnce(
+      property,
+      decorator,
+      'has a value that is not a constant that can be read from the source, ' +
+        `so ${names} is omitted`
+    )
+  }
+
+  private warnOnce(
+    { owner, name }: PropertyInfo,
+    decorator: DecoratorInfo,
+    problem: string
+  ): void {
+    if (this.unreadable.has(decorator.node)) return
+    this.unreadable.add(decorator.node)
+    const className = owner.name?.text ?? 'default'
+    console.warn(
+      `[ts-class-to-openapi] ${className}.${name}: @${decorator.name}() ` +
+        problem
+    )
   }
 
   private getTransformCalls(): TransformCallIndex {
@@ -1823,16 +971,10 @@ export class SchemaBuilder {
                       ? match.node
                       : undefined
                   if (classNode?.typeParameters) {
-                    const typeMap = new Map<string, string>()
-                    classNode.typeParameters.forEach((param, i) => {
-                      const typeArg = firstArg.typeArguments![i]
-                      if (typeArg) {
-                        typeMap.set(
-                          param.name.text,
-                          this.getTypeNodeToString(typeArg, new Map())
-                        )
-                      }
-                    })
+                    const typeMap = this.createTypeArguments(
+                      classNode,
+                      firstArg.typeArguments
+                    )
                     if (typeMap.size > 0) {
                       // Key by class name — no stack trace needed at call time.
                       index.typeArguments.set(className, typeMap)
@@ -1876,8 +1018,8 @@ export class SchemaBuilder {
   public getTypeArguments(
     className: string,
     classNode: ts.ClassDeclaration
-  ): Map<string, string> {
-    if (!classNode.typeParameters) return new Map()
+  ): TypeArguments {
+    if (!classNode.typeParameters) return NO_TYPE_ARGUMENTS
 
     const calls = this.getTransformCalls()
     const indexedTypeMap = calls.typeArguments.get(className)
@@ -1889,34 +1031,86 @@ export class SchemaBuilder {
     // type parameter defaults so the non-generic call gets correct results.
     // The generic call site resolves via the extending subclass instead.
     if (indexedTypeMap && !(hasNonGenericCall && allHaveDefaults)) {
-      return new Map(indexedTypeMap)
+      return indexedTypeMap
     }
 
     // No call-site type args, or ambiguous — use type parameter defaults
-    const typeArguments = new Map<string, string>()
-    for (const param of classNode.typeParameters) {
-      if (param.defaultType) {
-        typeArguments.set(
-          param.name.text,
-          this.getTypeNodeToString(param.defaultType, new Map())
-        )
-      }
-    }
-    return typeArguments
+    return this.createTypeArguments(
+      classNode,
+      classNode.typeParameters.map(param => param.defaultType)
+    )
   }
 
   /** Builds a new schema, which shares nothing with the ones built before. */
   public buildSchema(
     classNode: ts.ClassDeclaration,
-    typeArguments: Map<string, string>
+    typeArguments: TypeArguments
   ): SchemaType {
-    return this.getSchemaFromProperties({
-      properties: this.getPropertiesByClassDeclaration(
-        classNode,
-        undefined,
-        typeArguments
-      ),
-      classDeclaration: classNode,
-    }) as SchemaType
+    const expanded = { count: 0 }
+    return this.getSchemaFromProperties(
+      this.getPropertiesByClassDeclaration(classNode, undefined, typeArguments),
+      ({ owner, typeArguments }) => ({
+        typeArguments,
+        owner,
+        building: classNode,
+        classes: new Set(),
+        objects: [],
+        aliases: [],
+        expanded,
+      })
+    ) as SchemaType
   }
+}
+
+type DeclaredProperty = (ts.PropertyDeclaration | ts.ParameterDeclaration) & {
+  readonly name: ts.Identifier | ts.StringLiteral
+}
+
+/**
+ * The properties that a member of a class declares. A constructor declares the
+ * ones of its parameters with a modifier: `constructor(public id: number)`.
+ */
+function getAllProperties(member: ts.ClassElement): DeclaredProperty[] {
+  const declarations: readonly (
+    ts.PropertyDeclaration | ts.ParameterDeclaration
+  )[] = ts.isConstructorDeclaration(member)
+    ? member.parameters.filter(({ modifiers }) =>
+        modifiers?.some(({ kind }) => PARAMETER_PROPERTY_MODIFIERS.has(kind))
+      )
+    : ts.isPropertyDeclaration(member)
+      ? [member]
+      : []
+  return declarations.filter(
+    (declaration): declaration is DeclaredProperty =>
+      ts.isIdentifier(declaration.name) || ts.isStringLiteral(declaration.name)
+  )
+}
+
+/** The same without the private and protected ones. */
+const getDeclaredProperties = (member: ts.ClassElement): DeclaredProperty[] =>
+  getAllProperties(member).filter(({ modifiers }) => !ts.isHidden(modifiers))
+
+const PARAMETER_PROPERTY_MODIFIERS: ReadonlySet<ts.SyntaxKind> = new Set([
+  ts.SyntaxKind.PublicKeyword,
+  ts.SyntaxKind.PrivateKeyword,
+  ts.SyntaxKind.ProtectedKeyword,
+  ts.SyntaxKind.ReadonlyKeyword,
+  ts.SyntaxKind.OverrideKeyword,
+])
+
+/** The arguments of a decorator that only the checker can understand. */
+function getArgumentsWithType(decorator: DecoratorInfo): ts.Node[] {
+  const { name, arguments: args } = decorator
+  const count =
+    name === validatorDecorators.IsEnum.name
+      ? 1
+      : (KEYWORDS_BY_DECORATOR.get(name)?.length ?? 0)
+  return args
+    .slice(0, count)
+    .filter(
+      node =>
+        !ts.isNumericLiteral(node) &&
+        !ts.isArrayLiteralExpression(node) &&
+        !ts.isObjectLiteralExpression(node)
+    )
 }

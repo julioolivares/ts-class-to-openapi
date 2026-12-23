@@ -1,48 +1,83 @@
 /** The subset of the TypeScript API that describes code: nodes, types, symbols. */
 import type { NodeHandle, Symbol } from 'typescript/sync'
 import {
+  getJSDocCommentsAndTags,
   getTextOfJSDocComment as getText,
   isClassDeclaration,
+  isJSDoc,
+  isTypeAliasDeclaration,
   SyntaxKind,
 } from 'typescript/ast'
 import type {
   ClassDeclaration,
   Declaration,
   JSDoc,
+  Node,
   NodeArray,
+  TypeAliasDeclaration,
 } from 'typescript/ast'
 
-export { ObjectFlags, SymbolFlags, TypeFlags } from 'typescript/sync'
-export type { ObjectType, Symbol, Type, TypeReference } from 'typescript/sync'
 export {
-  getJSDocCommentsAndTags,
+  CheckFlags,
+  ElementFlags,
+  ObjectFlags,
+  SymbolFlags,
+  TypeFlags,
+} from 'typescript/sync'
+export type {
+  IndexInfo,
+  IntersectionType,
+  ObjectType,
+  Symbol,
+  TupleTypeReference,
+  Type,
+  TypeReference,
+  UnionType,
+} from 'typescript/sync'
+export {
   isArrayLiteralExpression,
   isArrayTypeNode,
+  isAsExpression,
+  isBinaryExpression,
   isCallExpression,
   isClassDeclaration,
-  isConditionalTypeNode,
+  isConstructorDeclaration,
   isDecorator,
+  isElementAccessExpression,
   isEnumMember,
   isExpressionWithTypeArguments,
   isIdentifier,
-  isIndexedAccessTypeNode,
-  isInterfaceDeclaration,
-  isIntersectionTypeNode,
-  isJSDoc,
-  isMappedTypeNode,
+  isIndexSignatureDeclaration,
+  isLiteralTypeNode,
+  isNamedTupleMember,
+  isNonNullExpression,
+  isNoSubstitutionTemplateLiteral,
   isNumericLiteral,
   isObjectLiteralExpression,
+  isOptionalTypeNode,
+  isParameterDeclaration,
+  isParenthesizedExpression,
+  isParenthesizedTypeNode,
   isPrefixUnaryExpression,
   isPropertyAccessExpression,
   isPropertyAssignment,
   isPropertyDeclaration,
+  isPropertySignatureDeclaration,
+  isRegularExpressionLiteral,
+  isRestTypeNode,
+  isSatisfiesExpression,
+  isShorthandPropertyAssignment,
   isSpreadAssignment,
+  isSpreadElement,
   isStringLiteral,
-  isTypeAliasDeclaration,
+  isTupleTypeNode,
+  isTypeAssertion,
   isTypeLiteralNode,
   isTypeOperatorNode,
   isTypeReferenceNode,
   isUnionTypeNode,
+  isVariableDeclaration,
+  NodeFlags,
   SyntaxKind,
 } from 'typescript/ast'
 export type {
@@ -53,10 +88,17 @@ export type {
   ClassElement,
   Declaration,
   EnumMember,
+  Expression,
+  Identifier,
+  LiteralTypeNode,
   Node,
   NodeArray,
+  ObjectLiteralExpression,
+  ParameterDeclaration,
   PropertyDeclaration,
   SourceFile,
+  StringLiteral,
+  TupleTypeNode,
   TypeNode,
   TypeReferenceNode,
   UnionTypeNode,
@@ -66,9 +108,7 @@ export type {
  * Text of a JSDoc comment. The function of TypeScript 7 with the same name
  * turns `{@link User#email}` into `{@link User.email}`.
  */
-export function getTextOfJSDocComment(
-  comment: JSDoc['comment']
-): string | undefined {
+function getTextOfJSDocComment(comment: JSDoc['comment']): string | undefined {
   if (!comment || typeof comment === 'string') return comment
   return comment
     .map(part => {
@@ -79,6 +119,23 @@ export function getTextOfJSDocComment(
         : text
     })
     .join('')
+}
+
+/** All the text of the JSDoc comments of a declaration. */
+export function getJsDocText(node: Node): string | undefined {
+  const texts = getJSDocCommentsAndTags(node)
+    .filter(isJSDoc)
+    .map(({ comment }) => getTextOfJSDocComment(comment)?.trim())
+    .filter(text => !!text)
+  return texts.length > 0 ? texts.join('\n') : undefined
+}
+
+/** Whether a declaration is private or protected. */
+export function isHidden(modifiers: NodeArray<Node> | undefined): boolean {
+  return !!modifiers?.some(
+    ({ kind }) =>
+      kind === SyntaxKind.PrivateKeyword || kind === SyntaxKind.ProtectedKeyword
+  )
 }
 
 const isClassHandle = (handle: NodeHandle<Declaration>): boolean =>
@@ -97,4 +154,32 @@ export function findClassDeclaration(
   return declaration && isClassDeclaration(declaration)
     ? declaration
     : undefined
+}
+
+/** Returns the type alias of a symbol, if it is one. */
+export function findTypeAlias(
+  symbol: Symbol
+): TypeAliasDeclaration | undefined {
+  const declaration = symbol.declarations
+    .find(({ kind }) => kind === SyntaxKind.TypeAliasDeclaration)
+    ?.resolve()
+  return declaration && isTypeAliasDeclaration(declaration)
+    ? declaration
+    : undefined
+}
+
+/** The files of the default libraries, which come with the compiler. */
+const DEFAULT_LIBRARY =
+  /\/typescript(?:-[^/]+)?\/lib\/lib\.(?:[^/]+\.)?d\.[cm]?ts$/
+
+/** Whether some declaration is in a package or in the default libraries. */
+export function isExternal(symbol: Symbol): boolean {
+  return symbol.declarations.some(
+    ({ path }) => path.includes('/node_modules/') || DEFAULT_LIBRARY.test(path)
+  )
+}
+
+/** Whether some declaration is in the default libraries of TypeScript. */
+export function isFromDefaultLibrary(symbol: Symbol): boolean {
+  return symbol.declarations.some(({ path }) => DEFAULT_LIBRARY.test(path))
 }

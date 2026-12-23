@@ -1,4 +1,6 @@
 import type * as ts from './compiler/index.js'
+import type { TypeArguments } from './type-schemas.js'
+
 type Property =
   | ({ [key: string]: any } & { type: string } & {
       description?: string | undefined
@@ -22,8 +24,10 @@ type SchemaType =
 interface DecoratorInfo {
   /** The name of the decorator (e.g., "IsString", "MinLength") */
   name: string
-  /** Arguments passed to the decorator */
-  arguments: any[]
+  /** The decorator in the source */
+  node: ts.Node
+  /** Arguments passed to the decorator, as they are written */
+  arguments: readonly ts.Node[]
 }
 
 /**
@@ -33,41 +37,16 @@ interface DecoratorInfo {
 interface PropertyInfo {
   /** The name of the property */
   name: string
-  /** The TypeScript type of the property as a string */
-  type: string
+  /** What declares it: a property, or a parameter of the constructor */
+  declaration: ts.PropertyDeclaration | ts.ParameterDeclaration
+  /** The class that declares it, which may be a parent of the one described */
+  owner: ts.ClassDeclaration
+  /** Meaning of the type parameters of that class, by name */
+  typeArguments: TypeArguments
   /** Array of decorators applied to this property */
   decorators: DecoratorInfo[]
   /** Whether the property is optional (has ? operator) */
   isOptional: boolean
-  /** Whether the property type is a generic type */
-  isGeneric: boolean
-
-  /** Whether the property type is a primitive type */
-  isPrimitive: boolean
-
-  /** Whether the property type is a class type */
-  isClassType?: boolean
-
-  /** Whether the property type is an array type */
-  isArray?: boolean
-
-  /** Whether the property type is an enum type */
-  isEnum?: boolean
-
-  /** The original TypeScript property declaration (optional) */
-  originalProperty: ts.PropertyDeclaration
-
-  /** Whether the property is a reference to another or yourselves schema */
-  isRef?: boolean
-
-  isTypeLiteral?: boolean
-
-  /** The class declaration reference when the property is a type literal with a class argument */
-  typeLiteralClassReference?: ts.ClassDeclaration
-
-  /** The class declaration reference when the property is a resolved generic type pointing to a class */
-  genericClassReference?: ts.ClassDeclaration | undefined
-
   jsComment?: string | undefined
 }
 

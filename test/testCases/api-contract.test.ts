@@ -5,6 +5,9 @@ import { readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { transform } from '../../src/index.js'
 import type { SchemaType, TransformerOptions } from '../../src/index.js'
+import { compare, MISSING, showChanges } from '../api-contract/compare.js'
+import type { Comparison, IntendedChange } from '../api-contract/compare.js'
+import { intendedChanges } from '../api-contract/intended-changes.js'
 import type { ApiDescription } from '../api-contract/describe.js'
 
 /**
@@ -13,6 +16,10 @@ import type { ApiDescription } from '../api-contract/describe.js'
  * here the code is wrong, not the reference. How the reference was generated,
  * and when it may be generated again, is explained in
  * `test/api-contract/describe.ts`.
+ *
+ * The changes that a later version makes on purpose are declared, one by one, in
+ * `test/api-contract/intended-changes.ts`. Any other difference is an error, and
+ * so is a declared one that no longer happens.
  */
 const FOLDER = resolve(import.meta.dirname, '../api-contract')
 const REFERENCE = join(FOLDER, '1.6.0.json')
@@ -40,58 +47,14 @@ function describeCurrentCode(): ApiDescription {
   return JSON.parse(output)
 }
 
-const isObject = (value: unknown): value is Record<string, unknown> =>
-  typeof value === 'object' && value !== null
+type Section = 'classes' | 'byFilePath'
 
-/** Lists every difference, also in the order of the keys, with its path. */
-function findChanges(before: unknown, now: unknown, path = ''): string[] {
-  if (
-    !isObject(before) ||
-    !isObject(now) ||
-    Array.isArray(before) !== Array.isArray(now)
-  ) {
-    return Object.is(before, now)
-      ? []
-      : [`${path}: was ${JSON.stringify(before)}, is ${JSON.stringify(now)}`]
-  }
-
-  const keysBefore = Object.keys(before)
-  const keysNow = Object.keys(now)
-  const changes = keysBefore
-    .filter(key => key in now)
-    .flatMap(key => findChanges(before[key], now[key], `${path}.${key}`))
-  const missing = keysBefore.filter(key => !(key in now))
-  const added = keysNow.filter(key => !(key in before))
-  if (missing.length > 0 || added.length > 0) {
-    changes.push(
-      ...missing.map(
-        key => `${path}.${key}: was ${JSON.stringify(before[key])}, is missing`
-      ),
-      ...added.map(
-        key => `${path}.${key}: did not exist, is ${JSON.stringify(now[key])}`
-      )
-    )
-  } else if (keysBefore.join('\n') !== keysNow.join('\n')) {
-    changes.push(`${path}: keys were [${keysBefore}], are [${keysNow}]`)
-  }
-  return changes
-}
-
-function assertUnchanged(
-  before: ApiDescription['classes'],
-  now: ApiDescription['classes']
-): void {
-  const changes = Object.entries(before).flatMap(([name, description]) =>
-    // Classes added after the reference are not part of the contract
-    name in now
-      ? findChanges(description, now[name], name)
-      : [`${name}: the class is missing`]
-  )
-  const shown = changes.slice(0, 25).join('\n')
+function assertOnlyIntended({ undeclared }: Comparison): void {
   assert.strictEqual(
-    changes.length,
+    undeclared.length,
     0,
-    `${changes.length} differences with the published 1.6.0:\n${shown}`
+    `${undeclared.length} objects have differences with the published 1.6.0 ` +
+      `that are not declared:\n${showChanges(undeclared)}`
   )
 }
 
@@ -99,6 +62,8 @@ describe('Contract with the clients of 1.6.0', () => {
   const reference = readReference()
   let current: ApiDescription
   const getCurrent = (): ApiDescription => (current ??= describeCurrentCode())
+  const compareSection = (section: Section): Comparison =>
+    compare(reference[section], getCurrent()[section], intendedChanges, section)
 
   test('should have a complete reference', () => {
     assert.ok(Object.keys(reference.classes).length >= 102)
@@ -109,19 +74,73 @@ describe('Contract with the clients of 1.6.0', () => {
     assert.deepStrictEqual(getCurrent().exports, reference.exports)
   })
 
-  test('should return the same schema for every class', () => {
-    assertUnchanged(reference.classes, getCurrent().classes)
+  test('should only change the schemas of the classes on purpose', () => {
+    assertOnlyIntended(compareSection('classes'))
   })
 
   test('should choose the same class by filePath', () => {
-    assertUnchanged(reference.byFilePath, getCurrent().byFilePath)
+    assertOnlyIntended(compareSection('byFilePath'))
+  })
+
+  test('should still make every change that is declared', () => {
+    const { unused } = compareSection('classes')
+    const unusedByFilePath = new Set(compareSection('byFilePath').unused)
+    assert.deepStrictEqual(
+      unused.filter(change => unusedByFilePath.has(change)),
+      []
+    )
   })
 
   test('should treat unknown classes in the same way', () => {
-    assertUnchanged(
-      { unknownClass: reference.unknownClass },
-      { unknownClass: getCurrent().unknownClass }
+    assertOnlyIntended(
+      compare(
+        { unknownClass: reference.unknownClass },
+        { unknownClass: getCurrent().unknownClass }
+      )
     )
+  })
+})
+
+describe('Comparison with the reference', () => {
+  const describeClass = (result: unknown): ApiDescription['classes'] => ({
+    User: { result, warnings: [], isShared: true },
+  })
+  const before = describeClass({ id: { type: 'integer', minimum: 0 } })
+  const change: IntendedChange = {
+    item: 'test',
+    reason: 'test',
+    path: '.User.result.id',
+    keys: { type: ['integer', 'number'], minimum: [0, MISSING] },
+  }
+  const compareWith = (result: unknown): Comparison =>
+    compare(before, describeClass(result), [change])
+
+  test('should accept a declared change, and miss it if it does not happen', () => {
+    assert.deepStrictEqual(compareWith({ id: { type: 'number' } }), {
+      undeclared: [],
+      unused: [],
+    })
+    assert.deepStrictEqual(compare(before, before, [change]), {
+      undeclared: [],
+      unused: [change],
+    })
+  })
+
+  test('should not accept anything else', () => {
+    const others = [
+      // Another value, only a part of the change, or one more key
+      { id: { type: 'string' } },
+      { id: { type: 'number', minimum: 0 } },
+      { id: { type: 'number', format: 'double' } },
+      // Another object, a missing one, or another order
+      { id: { type: 'integer', minimum: 0 }, age: { type: 'number' } },
+      {},
+      { id: { minimum: 0, type: 'integer' } },
+    ]
+    for (const result of others) {
+      assert.strictEqual(compareWith(result).undeclared.length, 1)
+    }
+    assert.strictEqual(compare(before, {}, [change]).undeclared.length, 1)
   })
 })
 

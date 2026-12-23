@@ -46,11 +46,12 @@ console.log(JSON.stringify(schema, null, 2))
     "properties": {
       "id": {
         "type": "number",
+        "format": "integer",
         "description": "User identifier, is a primary key"
       },
       "name": { "type": "string" },
       "email": { "type": "string" },
-      "age": { "type": "number" }
+      "age": { "type": "number", "format": "integer" }
     },
     "required": ["id", "name", "email"]
   }
@@ -172,7 +173,7 @@ const schema = transform(User)
   "schema": {
     "type": "object",
     "properties": {
-      "id": { "type": "number" },
+      "id": { "type": "number", "format": "integer" },
       "name": { "type": "string" },
       "email": { "type": "string" },
       "address": {
@@ -189,7 +190,7 @@ const schema = transform(User)
         "items": {
           "type": "object",
           "properties": {
-            "id": { "type": "number" },
+            "id": { "type": "number", "format": "integer" },
             "name": { "type": "string" },
             "permissions": {
               "type": "array",
@@ -233,12 +234,14 @@ const schema = transform(ConcreteString)
     "type": "object",
     "properties": {
       "data": { "type": "string" },
-      "other": { "type": "number" }
+      "other": { "type": "number", "format": "integer" }
     },
     "required": ["data", "other"]
   }
 }
 ```
+
+A property that a subclass declares again replaces the one of the parent: its type, its decorators and whether it is required.
 
 ### 4. Generic Classes
 
@@ -276,7 +279,7 @@ const schema = transform(PaginatedResponse<User>)
         "items": {
           "type": "object",
           "properties": {
-            "id": { "type": "number" },
+            "id": { "type": "number", "format": "integer" },
             "name": { "type": "string" },
             "email": { "type": "string" }
           },
@@ -358,6 +361,80 @@ const schema = transform(Task)
       }
     },
     "required": ["assignedTo", "status", "title", "completed", "dueDate"]
+  }
+}
+```
+
+### 6. Unions, Interfaces and Nullable Properties
+
+Interfaces, type aliases, inline objects, `Record`, tuples and unions are described as well, alone or inside each other. A property without a type annotation uses the type that TypeScript infers, and `null` is part of the schema:
+
+```typescript
+import { transform } from 'ts-class-to-openapi'
+
+interface Address {
+  street: string
+  zipCode: string | null
+}
+
+class Customer {
+  tags = ['new']
+  size: 'small' | 'large' | null
+  address: Address
+  prices: Record<string, number>
+  contact: string | Address
+
+  constructor(public id: number) {}
+}
+
+const schema = transform(Customer)
+```
+
+**Generated output:**
+
+```json
+{
+  "name": "Customer",
+  "schema": {
+    "type": "object",
+    "properties": {
+      "tags": {
+        "type": "array",
+        "items": { "type": "string" }
+      },
+      "size": {
+        "type": ["string", "null"],
+        "enum": ["small", "large", null]
+      },
+      "address": {
+        "type": "object",
+        "properties": {
+          "street": { "type": "string" },
+          "zipCode": { "type": ["string", "null"] }
+        },
+        "required": ["street", "zipCode"]
+      },
+      "prices": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": { "type": "number", "format": "integer" }
+      },
+      "contact": {
+        "anyOf": [
+          { "type": "string" },
+          {
+            "type": "object",
+            "properties": {
+              "street": { "type": "string" },
+              "zipCode": { "type": ["string", "null"] }
+            },
+            "required": ["street", "zipCode"]
+          }
+        ]
+      },
+      "id": { "type": "number", "format": "integer" }
+    },
+    "required": ["tags", "size", "address", "prices", "contact", "id"]
   }
 }
 ```
@@ -624,26 +701,60 @@ const schema = transform(User)
 // schema.properties will only contain "name" and "email"
 ```
 
+The same applies to the properties that a constructor declares in its parameters. A parameter without a modifier is not a property:
+
+```typescript
+class Product {
+  constructor(
+    public id: number, // ✅ Included
+    private cost: number, // ❌ Excluded
+    source: string, // ❌ Not a property
+    readonly name?: string // ✅ Included, and optional
+  ) {}
+}
+```
+
 ## 📋 Supported TypeScript Types
 
 The following TypeScript types are automatically mapped to OpenAPI schema types:
 
-| TypeScript Type         | OpenAPI Type         | Format      | Description                       |
-| ----------------------- | -------------------- | ----------- | --------------------------------- |
-| `string`                | `string`             | —           | String values                     |
-| `number`                | `number`             | `integer`   | Numeric values                    |
-| `boolean`               | `boolean`            | —           | Boolean values                    |
-| `Date`                  | `string`             | `date-time` | Date/time values                  |
-| `BigInt`                | `integer`            | `int64`     | Large integer values              |
-| `Buffer` / `Uint8Array` | `string`             | `binary`    | Binary data                       |
-| `File`                  | `binary`             | `binary`    | Binary data                       |
-| `Symbol`                | `string`             | —           | Mapped as string                  |
-| `any` / `unknown`       | `object`             | —           | With `additionalProperties: true` |
-| `T[]` / `Array<T>`      | `array`              | —           | Typed arrays                      |
-| `enum`                  | `string` or `number` | —           | With `enum` values                |
-| `string \| null`        | `string`             | —           | Union types (nullable filtered)   |
+| TypeScript Type                     | OpenAPI Type           | Format      | Description                                   |
+| ----------------------------------- | ---------------------- | ----------- | --------------------------------------------- |
+| `string`                            | `string`               | —           | String values                                 |
+| `number`                            | `number`               | `integer`   | Numeric values (see the note below)           |
+| `boolean`                           | `boolean`              | —           | Boolean values                                |
+| `Date`                              | `string`               | `date-time` | Date/time values                              |
+| `BigInt`                            | `integer`              | `int64`     | Large integer values                          |
+| `Buffer` / `Uint8Array`             | `string`               | `binary`    | Binary data                                   |
+| `File`                              | `binary`               | `binary`    | Binary data                                   |
+| `Symbol`                            | `string`               | —           | Mapped as string                              |
+| `any` / `unknown`                   | `object`               | —           | With `additionalProperties: true`             |
+| `T[]` / `Array<T>` / `readonly T[]` | `array`                | —           | Typed arrays, also nested (`T[][]`)           |
+| `[A, B?]`                           | `array`                | —           | With `prefixItems`, `minItems` and `maxItems` |
+| `enum`                              | `string` or `number`   | —           | With `enum` values                            |
+| `'a' \| 'b'`, `1 \| 2`              | `string` or `number`   | —           | With `enum` values                            |
+| Interfaces, inline objects          | `object`               | —           | With `properties` and `required`              |
+| `Record<string, T>`                 | `object`               | —           | With `T` in `additionalProperties`            |
+| `Record<'a' \| 'b', T>`             | `object`               | —           | With `properties` and `required`              |
+| `string \| number`                  | `["string", "number"]` | `integer`   | Several types                                 |
+| `string \| User`                    | —                      | —           | With `anyOf`                                  |
+| `string \| null`                    | `["string", "null"]`   | —           | Nullable values                               |
 
-> **Union types**: For union types like `string | null` or `Date | undefined`, the library filters out `null` and `undefined` and uses the first meaningful type.
+> **Numbers**: TypeScript does not tell integers from decimals. A `number` without a type decorator has the format `integer`, because most of them are identifiers and foreign keys, and this way the examples that Swagger UI and Scalar generate have no decimals. Use `@IsNumber()` for the ones with decimals, like a price, and `@IsInt()` for a strict integer:
+>
+> | Declaration                 | Type      | Format    |
+> | --------------------------- | --------- | --------- |
+> | `categoryId: number`        | `number`  | `integer` |
+> | `@IsInt() quantity: number` | `integer` | `int32`   |
+> | `@IsNumber() price: number` | `number`  | `double`  |
+>
+> The items of a `number[]`, numeric enums and literals have no format.
+
+> **Union types**: `null` is part of the schema, as OpenAPI 3.1 does it: in the list of types, in the values of an `enum`, or as `{ "type": "null" }` next to a `$ref`. `undefined` is ignored. Neither of them changes whether the property is required.
+
+> **Other types**: `Map`, `Set`, `Promise`, utility types like `Partial`, functions and the types of `node_modules` that are not classes are any object (`additionalProperties: true`). So is the point where an interface contains itself.
+>
+> There is one exception: if the whole property is one of these types, or an array of them (`X[]`), and its first type argument is a class, it has the schema of that class. For example, `Promise<User>`, `Set<User>` and `Partial<User>` return the schema of `User`, and `Set<string>`, `Map<string, User>` and `Partial<User> | null` do not.
 
 ## 🎯 Required Properties Rules
 
@@ -698,17 +809,22 @@ class User {
 
 ### Type Validation Decorators
 
-| Decorator                        | Generated Schema Property                       | Description                       |
-| -------------------------------- | ----------------------------------------------- | --------------------------------- |
-| `@IsString()`                    | `type: "string"`                                | String type validation            |
-| `@IsInt()`                       | `type: "integer", format: "int32"`              | Integer type validation           |
-| `@IsNumber()`                    | `type: "number", format: "double"`              | Number type validation            |
-| `@IsBoolean()`                   | `type: "boolean"`                               | Boolean type validation           |
-| `@IsEmail()`                     | `type: "string", format: "email"`               | Email format validation           |
-| `@IsDate()`                      | `type: "string", format: "date-time"`           | Date format validation            |
-| `@IsEnum(enumObject)`            | `type: "string/number/boolean", enum: [values]` | Enum constraint validation        |
-| `@IsIn(['value a', 'value b'])`  | `type: "string/number/boolean"`                 | List value constraint             |
-| `@IsNotIn(['a', 'value b'])`     | `type: "string/number/boolean"`                 | List value constraint not allowed |
+| Decorator                       | Generated Schema Property                       | Description                       |
+| ------------------------------- | ----------------------------------------------- | --------------------------------- |
+| `@IsString()`                   | `type: "string"`                                | String type validation            |
+| `@IsInt()`                      | `type: "integer", format: "int32"`              | Integer type validation           |
+| `@IsNumber()`                   | `type: "number", format: "double"`              | Number type validation            |
+| `@IsBoolean()`                  | `type: "boolean"`                               | Boolean type validation           |
+| `@IsEmail()`                    | `type: "string", format: "email"`               | Email format validation           |
+| `@IsDate()`                     | `type: "string", format: "date-time"`           | Date format validation            |
+| `@IsEnum(enumObject)`           | `type: "string/number/boolean", enum: [values]` | Enum constraint validation        |
+| `@IsIn(['value a', 'value b'])` | `type: "string/number/boolean"`                 | List value constraint             |
+| `@IsNotIn(['a', 'value b'])`    | `type: "string/number/boolean"`                 | List value constraint not allowed |
+| `@IsUrl()`                      | `type: "string", format: "uri"`                 | URL validation                    |
+| `@IsUUID()`                     | `type: "string", format: "uuid"`                | UUID validation                   |
+| `@IsDateString()`               | `type: "string", format: "date-time"`           | ISO 8601 date text                |
+
+These decorators do not remove the `null` of a nullable property.
 
 ### String Validation Decorators
 
@@ -718,6 +834,9 @@ class User {
 | `@MinLength(n)`     | `minLength: n`                   | Minimum string length |
 | `@MaxLength(n)`     | `maxLength: n`                   | Maximum string length |
 | `@Length(min, max)` | `minLength: min, maxLength: max` | String length range   |
+| `@Matches(/regex/)` | `pattern: "regex"`               | Regular expression    |
+
+> **Note**: JSON Schema has no flags for regular expressions. If one changes the meaning, like the `i` of `/^a$/i`, or the syntax, like `v`, `pattern` is omitted with a warning.
 
 ### Number Validation Decorators
 
@@ -725,7 +844,7 @@ class User {
 | --------------- | ------------------------- | --------------------- |
 | `@Min(n)`       | `minimum: n`              | Minimum numeric value |
 | `@Max(n)`       | `maximum: n`              | Maximum numeric value |
-| `@IsPositive()` | `minimum: 0`              | Positive number (≥ 0) |
+| `@IsPositive()` | `exclusiveMinimum: 0`     | Positive number (> 0) |
 
 ### Array Validation Decorators
 
@@ -735,6 +854,32 @@ class User {
 | `@ArrayNotEmpty()` | `minItems: 1` + required  | Non-empty array requirement |
 | `@ArrayMinSize(n)` | `minItems: n`             | Minimum array size          |
 | `@ArrayMaxSize(n)` | `maxItems: n`             | Maximum array size          |
+
+With `{ each: true }`, the string and number rules describe the items of the array instead of the array itself:
+
+```typescript
+class Survey {
+  @MaxLength(20, { each: true })
+  tags: string[] // { "type": "array", "items": { "type": "string", "maxLength": 20 } }
+}
+```
+
+### Values of the Decorators
+
+The library reads the source code and never runs it. The value of a decorator can be a literal, a `const`, a property of a `const` object, or arithmetic with them:
+
+```typescript
+const limits = { min: 2, max: 10 * 2 }
+
+class User {
+  @MinLength(limits.min) // minLength: 2
+  @MaxLength(limits.max) // maxLength: 20
+  name: string
+
+  @Max(Number(process.env.MAX_AGE)) // omitted, with a warning in the console
+  age: number
+}
+```
 
 ## 📊 Comparison: Pure TypeScript vs Enhanced Mode
 
@@ -775,7 +920,7 @@ This library works with:
 - ✅ Pure TypeScript classes (no decorators needed)
 - ✅ class-validator decorated classes
 - ✅ Mixed usage (some classes with decorators, some without)
-- ✅ All TypeScript types: primitives, arrays, enums, nested objects
+- ✅ All TypeScript types: primitives, arrays, tuples, enums, literals, unions, interfaces, nested objects
 
 ### Module Compatibility
 
@@ -863,7 +1008,7 @@ Pure TypeScript classes work immediately, but if you want enhanced validation sc
 - ✅ **Access modifier filtering** - Excludes `private` and `protected` properties from the schema
 - ✅ **Nested object processing** - Automatic handling of complex relationships between objects
 - ✅ **Full typed array support** - Comprehensive compatibility with arrays (`T[]` and `Array<T>`) and validation constraints
-- ✅ **Union type support** - Handles union types by filtering out `null` and `undefined`
+- ✅ **Union type support** - Describes every type of a union, `null` included
 - ✅ **Integrated caching system** - Avoids reprocessing the same classes for as long as they exist
 - ✅ **Type safety** - Complete TypeScript support with precise type definitions
 - ✅ **Framework agnostic** - Compatible with any TypeScript project configuration
