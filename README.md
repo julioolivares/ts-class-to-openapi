@@ -756,7 +756,7 @@ class User {
 
 ### Requirements
 
-- Node.js >= 14.0.0
+- Node.js 20.19+ or 22.12+ (the TypeScript 7 native compiler used internally does not run on older versions)
 - TypeScript with minimal compiler options in `tsconfig.json`:
   ```json
   {
@@ -788,6 +788,23 @@ import { transform } from 'ts-class-to-openapi'
 // CommonJS
 const { transform } = require('ts-class-to-openapi')
 ```
+
+### Compiler Process
+
+The TypeScript compiler runs in a separate process that is started by the first call to `transform`. It ends together with your application. To free its memory, it also ends the first time that nobody needs it for 60 seconds. Classes that were already transformed do not need it, and it starts again on demand for the new ones; from then on it keeps running.
+
+Starting it again takes the same time as the first call. To avoid that, set `autoCleanup` (`true` by default) to `false` in the first call and it will never end before your application:
+
+```typescript
+transform(User, { autoCleanup: false })
+```
+
+The `maxCacheSize` option has no effect. It is only kept for compatibility.
+
+The compiler is a native program, and npm installs it as an optional dependency of `typescript` for the platform where you run `npm install`. This matters when you deploy:
+
+- Do not omit the optional dependencies (`--omit=optional`), and do not copy `node_modules` from another platform.
+- If you bundle your application, `node_modules` must still have `typescript`. The simplest way is to leave this library out of the bundle, for example with `--external:ts-class-to-openapi` in esbuild.
 
 ## 🔧 Troubleshooting
 
@@ -847,7 +864,7 @@ Pure TypeScript classes work immediately, but if you want enhanced validation sc
 - ✅ **Nested object processing** - Automatic handling of complex relationships between objects
 - ✅ **Full typed array support** - Comprehensive compatibility with arrays (`T[]` and `Array<T>`) and validation constraints
 - ✅ **Union type support** - Handles union types by filtering out `null` and `undefined`
-- ✅ **Integrated caching system** - Avoids reprocessing the same classes with configurable cache size
+- ✅ **Integrated caching system** - Avoids reprocessing the same classes for as long as they exist
 - ✅ **Type safety** - Complete TypeScript support with precise type definitions
 - ✅ **Framework agnostic** - Compatible with any TypeScript project configuration
 

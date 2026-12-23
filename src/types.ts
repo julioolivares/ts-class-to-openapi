@@ -1,4 +1,4 @@
-import ts from 'typescript'
+import type * as ts from './compiler/index.js'
 type Property =
   | ({ [key: string]: any } & { type: string } & {
       description?: string | undefined
@@ -72,13 +72,21 @@ interface PropertyInfo {
 }
 
 /**
- * Configuration options for SchemaTransformer memory management
+ * Configuration options of `transform`. Except for `sourceOptions`, only the
+ * ones given in the first call are used.
  * @interface TransformerOptions
  */
 interface TransformerOptions {
-  /** Maximum number of schemas to cache before cleanup (default: 100) */
+  /**
+   * Has no effect, and never had one. It is kept so that code that sets it still
+   * compiles. The schema of a class is cached for as long as the class exists.
+   */
   maxCacheSize?: number
-  /** Whether to automatically clean up cache (default: true) */
+  /**
+   * Whether to end the TypeScript compiler, a separate process, the first time
+   * that it is not needed for 60 seconds (default: true). It starts again on
+   * demand and then keeps running. The schemas already created are kept.
+   */
   autoCleanup?: boolean
 
   /** Options related to the source of the class being transformed */

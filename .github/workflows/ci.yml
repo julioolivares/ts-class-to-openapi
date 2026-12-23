@@ -44,7 +44,9 @@ jobs:
       - name: Run tests
         run: pnpm test
 
+      # tsdown necesita Node >= 22.18; en Node 20 validamos tipos y tests
       - name: Build
+        if: matrix.node-version != '20.x'
         run: pnpm build
 
   pack:
