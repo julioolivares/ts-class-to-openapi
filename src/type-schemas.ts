@@ -16,13 +16,14 @@ import {
   createEnumOfType,
   createGenericObject,
   createPrimitive,
-  createReference,
   createTuple,
 } from './schemas.js'
 import type { Schema, TupleElement } from './schemas.js'
+import type { SchemaReferences } from './schema-references.js'
 import { NO_TYPE_ARGUMENTS } from './type-arguments.js'
 import type {
   ClassInstance,
+  DeclaredInstance,
   TypeArgument,
   TypeArgumentReader,
   TypeArguments,
@@ -63,11 +64,8 @@ interface TypeScope {
   readonly owner: ClassInstance
   /** The class whose schema has the property, which may be a subclass. */
   readonly building: ts.ClassDeclaration
-  /**
-   * The classes that contain this type, except for the one that the whole schema
-   * is for. That one is described again the first time that it is inside another.
-   */
-  readonly classes: readonly ClassInstance[]
+  /** The classes that contain this type, from the one the schema is for. */
+  readonly classes: readonly DeclaredInstance[]
   /** The interfaces and other objects that contain this type. */
   readonly objects: readonly ScopedType[]
   /** The type aliases that contain this type. */
@@ -79,6 +77,13 @@ interface TypeScope {
   readonly instances: readonly ScopedType[]
   /** The same one for every class inside the schema. */
   readonly direction: Direction | undefined
+  /** The same ones for every class inside the schema. */
+  readonly references: SchemaReferences
+  /**
+   * Whether it refers to every class that has a name in `references`. The main
+   * schema describes them again at each place, as it has always done.
+   */
+  readonly isShared: boolean
   /** Shared by the whole schema. */
   readonly expanded: { count: number }
 }
@@ -629,12 +634,8 @@ class TypeSchemas {
     typeArguments: TypeArguments,
     scope: TypeScope
   ): Schema {
-    const { owner, building } = scope
-    const instance: ClassInstance = { declaration, typeArguments }
-    if (this.isTooDeep(instance, scope)) return createGenericObject()
-    // Self-referencing property, handle as a reference to avoid infinite recursion
-    return building.name && this.comparer.isSameInstance(owner, instance)
-      ? createReference(building.name.text)
+    return this.isTooDeep({ declaration, typeArguments }, scope)
+      ? createGenericObject()
       : this.describeClass(declaration, typeArguments, scope)
   }
 
@@ -645,8 +646,7 @@ class TypeSchemas {
   private isTooDeep(instance: ClassInstance, scope: TypeScope): boolean {
     const { declaration, typeArguments } = instance
     const { classes, owner } = scope
-    // The class that has the property is not one of them if it is a parent, or
-    // the one that the whole schema is for
+    // The class that has the property is not one of them if it is a parent
     const isOwnerThere = classes.at(-1)?.declaration === owner.declaration
     const containers = [...classes, ...(isOwnerThere ? [] : [owner])].filter(
       container => container.declaration === declaration
@@ -656,11 +656,7 @@ class TypeSchemas {
     if (!ts.isProjectClass(declaration)) {
       return [...typeArguments].some(entry => this.isOtherArgument(...entry))
     }
-    if (
-      containers.some(other => this.comparer.isSameInstance(other, instance))
-    ) {
-      return false
-    }
+    if (this.comparer.findRepeated(instance, classes) !== -1) return false
     const growth = this.comparer.countGrowth(instance, containers)
     return (
       growth >= MAX_NESTED_INSTANCES ||

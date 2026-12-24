@@ -13,9 +13,11 @@ const createGenericObject = (): Schema => ({
   additionalProperties: true,
 })
 
+const REFERENCE_PREFIX = '#/components/schemas/'
+
 /** Refers to a class by its name in the document of the client. */
 const createReference = (name: string): Schema => ({
-  $ref: `#/components/schemas/${name}`,
+  $ref: `${REFERENCE_PREFIX}${name}`,
 })
 
 const createNull = (): Schema => ({ type: jsPrimitives.null.value })
@@ -222,6 +224,12 @@ function resolveUnions(schema: Schema): void {
   getParts(schema).forEach(resolveUnions)
 }
 
+/** The names of the classes that a schema refers to, at any level. */
+const findReferences = (schema: Schema): string[] => [
+  ...(schema.$ref ? [schema.$ref.slice(REFERENCE_PREFIX.length)] : []),
+  ...getParts(schema).flatMap(findReferences),
+]
+
 /** The schemas that are directly inside another one. */
 const getParts = (schema: Schema): Schema[] =>
   [
@@ -377,6 +385,8 @@ function setType(schema: Schema, type: string, format?: string): void {
   narrow(schema, type)
   // Each of the alternatives that remain already has the type
   if (schema.anyOf) return
+  // The decorator decides, and nothing would be both things
+  delete schema.$ref
   schema.type = withNull(type, allowsNull(schema))
   if (format) schema.format = format
 }
@@ -429,6 +439,7 @@ export {
   createPrimitive,
   createReference,
   createTuple,
+  findReferences,
   getElementSchemas,
   getSchemasOfEach,
   joinEqual,

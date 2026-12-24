@@ -92,14 +92,14 @@ describe('Generic types of the project in a property', () => {
   })
 
   test('should be a reference inside themselves', () => {
-    const tree = { $ref: '#/components/schemas/Tree' }
+    const tree = { $ref: '#/components/schemas/TreeOfString' }
     assert.deepStrictEqual(
       schemaOf(HasTree).properties.tree,
       objectWith({ value: STRING, children: arrayOf(tree) })
     )
 
     // With other arguments, they are not the same type yet
-    const reference = { $ref: '#/components/schemas/Swapped' }
+    const reference = { $ref: '#/components/schemas/SwappedOfStringAndBoolean' }
     assert.deepStrictEqual(
       schemaOf(HasSwapped).properties.start,
       objectWith(
@@ -478,13 +478,13 @@ describe('Generic types that contain themselves without an end', () => {
         ['value']
       )
     assert.deepStrictEqual(properties, {
-      orNull: nodeOf('OrNull', nullable(user)),
-      orNothing: nodeOf('OrNothing', user),
-      orText: nodeOf('OrText', user),
-      and: nodeOf('And', GENERIC),
-      either: nodeOf('Either', user),
-      swapped: nodeOf('Swapped', STRING),
-      byAlias: nodeOf('ByAlias', nullable(user)),
+      orNull: nodeOf('OrNullOfUserOrNull', nullable(user)),
+      orNothing: nodeOf('OrNothingOfUserOrUndefined', user),
+      orText: nodeOf('OrTextOfStringOrUser', user),
+      and: nodeOf('AndOfA1AndUser', GENERIC),
+      either: nodeOf('EitherOfStringOrUserAndString', user),
+      swapped: nodeOf('SwappedOfStringOrUserAndStringOrUser', STRING),
+      byAlias: nodeOf('ByAliasOfUserOrNull', nullable(user)),
     })
   })
 
@@ -506,7 +506,7 @@ describe('Generic types that contain themselves without an end', () => {
         next: objectWith(
           {
             value: nullable(STRING),
-            next: { $ref: '#/components/schemas/Chain' },
+            next: { $ref: '#/components/schemas/ChainOfStringOrNull' },
           },
           ['value']
         ),

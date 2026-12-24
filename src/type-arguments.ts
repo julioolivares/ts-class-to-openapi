@@ -32,6 +32,11 @@ interface ClassInstance {
   readonly typeArguments: TypeArguments
 }
 
+/** The same for a class that a schema may describe, unlike an expression. */
+interface DeclaredInstance extends ClassInstance {
+  readonly declaration: ts.ClassDeclaration
+}
+
 /** Finds what the type parameters of a class mean, from the code that says it. */
 class TypeArgumentReader {
   constructor(private readonly checker: ts.CachedChecker) {}
@@ -133,6 +138,7 @@ export {
   NO_TYPE_ARGUMENTS,
   TypeArgumentReader,
   type ClassInstance,
+  type DeclaredInstance,
   type TypeArgument,
   type TypeArguments,
 }

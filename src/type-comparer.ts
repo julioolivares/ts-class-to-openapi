@@ -112,16 +112,21 @@ class TypeComparer {
     )
   }
 
-  /** Whether they are the same class, with the same type arguments. */
-  isSameInstance(one: ClassInstance, other: ClassInstance): boolean {
-    return (
-      one.declaration === other.declaration &&
-      // The ones of a package are only told apart by their name. Without type
-      // arguments, nobody says which one it is.
-      (!ts.isProjectClass(one.declaration) ||
-        one.typeArguments.size === 0 ||
-        other.typeArguments.size === 0 ||
-        this.getShape(one).key === this.getShape(other).key)
+  /**
+   * The position of the class that an instance would describe again, or -1. A
+   * class without type arguments does not have the schema of its instances.
+   * @param classes The ones that contain it.
+   */
+  findRepeated(
+    instance: ClassInstance,
+    classes: readonly ClassInstance[]
+  ): number {
+    return classes.findIndex(
+      other =>
+        other.declaration === instance.declaration &&
+        // The ones of a package are only told apart by their name
+        (!ts.isProjectClass(other.declaration) ||
+          this.getInstanceKey(other) === this.getInstanceKey(instance))
     )
   }
 
@@ -145,6 +150,11 @@ class TypeComparer {
       new Set(smaller.map(other => other.depth)).size +
       (shapes.length - comparable.length)
     )
+  }
+
+  /** A text that is equal for the same type arguments of a class. */
+  getInstanceKey(instance: ClassInstance): string {
+    return this.getShape(instance).key
   }
 
   /** A text that is equal for the type arguments that mean the same. */

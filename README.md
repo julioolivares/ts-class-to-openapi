@@ -208,6 +208,44 @@ const schema = transform(User)
 }
 ```
 
+#### Classes that contain themselves
+
+A class that is inside itself, directly or through others, is a `$ref` where it repeats:
+
+```typescript
+class Node {
+  value: string
+  next?: Node
+}
+
+class List {
+  first: Node
+}
+
+transform(Node)
+// "next": { "$ref": "#/components/schemas/Node" }, the schema that it returns
+```
+
+`transform(List)` does not return the schema of `Node` as its own, so it comes in `schemas`, which is only there if the references need it:
+
+```typescript
+const { name, schema, schemas } = transform(List)
+// schemas: { Node: { "type": "object", "properties": { ... } } }
+
+const components = {
+  schemas: { ...schemas, [name]: schema },
+}
+```
+
+With all of them in `components.schemas`, every `$ref` of the schema is valid. Keep in mind that:
+
+- A generic class inside the schema has its type arguments in the name: `Tree<User>` is `TreeOfUser`. The class given to `transform` keeps its own, `Tree`.
+- If two classes of the same schema have the same name, one of them has a number: `Node_2`.
+- A property has the type that declares it, also in a subclass: if `Employee` has `manager: Employee`, the `manager` of `class Director extends Employee` is an `Employee`.
+- The names are only different inside each result. If you put together results where one name means different things, such as the two values of `direction` or a class with other `typeArguments`, you have to rename the schemas and their references. Do it in a copy, because repeated calls return the same object.
+- The names of the classes are used as they are, and OpenAPI only accepts letters without accents, numbers, `.`, `-` and `_` in them.
+- The schema refers to a class even if its type argument is the class itself: with `class User extends Page<User>`, the items of the page are a `$ref` to `User`.
+
 ### 3. Class Inheritance
 
 Full support for class inheritance via `extends`. Properties from parent classes are automatically included in the generated schema, and generic type parameters are resolved:
@@ -317,6 +355,8 @@ const schemas = {
   OrderPage: transform(Page, { typeArguments: [Order] }).schema,
 }
 ```
+
+If the class contains itself, like `Tree<T>` with `children: Tree<T>[]`, both schemas have references to `Tree`. Use a subclass with a name for each one, and add its `schemas` too, see [Classes that contain themselves](#classes-that-contain-themselves).
 
 #### A subclass with a name
 
@@ -700,7 +740,9 @@ Transforms a class constructor function into an OpenAPI schema object.
     type: "object";
     properties: Record<string, any>;
     required: string[];
-  }
+  };
+  // Classes that the references need, see "Classes that contain themselves"
+  schemas?: Record<string, object>;
 }
 ```
 
@@ -1111,7 +1153,7 @@ Pure TypeScript classes work immediately, but if you want enhanced validation sc
 - ✅ **Optimized performance** - Singleton pattern implementation with caching system for repeated transformations
 - ✅ **Class inheritance** - Automatic resolution of properties from parent classes via `extends`
 - ✅ **Generics resolution** - Describes generic classes with the option `typeArguments` or a subclass, and the generic types of your code in any property
-- ✅ **Circular reference handling** - Automatically generates `$ref` references for self-referencing and mutually recursive classes
+- ✅ **Circular reference handling** - Uses `$ref` for the classes that contain themselves, and returns every schema that the references need
 - ✅ **Class name collision detection** - Smart property matching when multiple classes share the same name, with `filePath` disambiguation
 - ✅ **Access modifier filtering** - Excludes `private` and `protected` properties from the schema
 - ✅ **Nested object processing** - Automatic handling of complex relationships between objects

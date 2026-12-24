@@ -2,6 +2,7 @@ import { resolve } from 'node:path'
 import { ProjectHost } from './compiler/index.js'
 import type { TimeLimits } from './compiler/index.js'
 import { SchemaBuilder } from './schema-builder.js'
+import type { BuiltSchema } from './schema-builder.js'
 import type { Direction, SchemaType, TransformerOptions } from './types.js'
 
 /** Taken when the module is loaded, so a later `chdir` does not change it. */
@@ -11,6 +12,7 @@ const DEFAULT_TS_CONFIG_PATH = resolve(process.cwd(), 'tsconfig.json')
 interface TransformResult {
   name: string
   schema: SchemaType
+  schemas?: Record<string, SchemaType>
 }
 
 /**
@@ -28,7 +30,7 @@ interface ClassResults {
 }
 
 /**
- * Copies a schema. Not `structuredClone`: test runners that isolate modules
+ * Copies some schemas. Not `structuredClone`: test runners that isolate modules
  * would get objects of another realm, which strict comparisons tell apart.
  */
 function copySchema<T>(value: T): T {
@@ -195,14 +197,14 @@ class SchemaTransformer {
 
     // Generic classes have always returned a new object on every call
     if (typeArguments.size > 0) {
-      const schema = builder.buildSchema(classNode, typeArguments, direction)
-      const pristine = copySchema(schema)
+      const built = builder.buildSchema(classNode, typeArguments, direction)
+      const pristine: BuiltSchema = copySchema(built)
       notFound.forEach(warnNotFound)
       remember(() => {
         notFound.forEach(warnNotFound)
-        return { name, schema: copySchema(pristine) }
+        return { name, ...copySchema(pristine) }
       })
-      return { name, schema }
+      return { name, ...built }
     }
 
     // The rest return the same object from the second call on, as long as it is
@@ -212,7 +214,7 @@ class SchemaTransformer {
     const known = results.shared.get(declaration)
     const shared = known ?? {
       name,
-      schema: builder.buildSchema(classNode, typeArguments, direction),
+      ...builder.buildSchema(classNode, typeArguments, direction),
     }
     results.shared.set(declaration, shared)
     remember(() => shared)
@@ -237,6 +239,11 @@ function transform<T>(
 ): {
   name: string
   schema: SchemaType
+  /**
+   * The classes inside the schema that contain themselves, by the name that the
+   * references use. Only there if the schema needs any.
+   */
+  schemas?: Record<string, SchemaType>
 } {
   const { direction, sourceOptions, typeArguments } = options ?? {}
   checkDirection(direction)

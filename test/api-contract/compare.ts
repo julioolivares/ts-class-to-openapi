@@ -3,6 +3,12 @@ import type { ApiDescription } from './describe.js'
 /** In place of the value of a key that is not there. */
 export const MISSING = '<missing>'
 
+/**
+ * In place of a value that is too long to repeat. The reference never changes,
+ * so it is safe for a value before. For one now, another test has to check it.
+ */
+export const ANY = '<any>'
+
 /** A key that changed, with its value in the reference and its value now. */
 export type KeyChange = readonly [before: unknown, now: unknown]
 
@@ -86,13 +92,22 @@ function findChanges(
   return keys.size > 0 ? [{ path, keys }, ...inside] : inside
 }
 
+const isChange = (
+  declared: KeyChange,
+  actual: KeyChange | undefined
+): boolean =>
+  actual !== undefined &&
+  declared.every(
+    (value, index) => value === ANY || isEqual(value, actual[index])
+  )
+
 const isPartOf = (
   { path, keys }: IntendedChange,
   { path: actualPath, keys: actual }: ObjectChange
 ): boolean =>
   (path === undefined || path === actualPath) &&
-  Object.entries(keys).every(
-    ([key, change]) => actual.has(key) && isEqual(actual.get(key), change)
+  Object.entries(keys).every(([key, change]) =>
+    isChange(change, actual.get(key))
   )
 
 /** Compares the schemas, and takes away the changes that were intended. */
