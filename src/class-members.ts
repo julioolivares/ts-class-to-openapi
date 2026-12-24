@@ -1,6 +1,7 @@
 import * as ts from './compiler/index.js'
 import { findArgumentsWithType } from './decorator-reader.js'
 import { transformerDecorators } from './decorators.js'
+import { findVisibleMembers } from './object-members.js'
 import type { TypeArgumentReader, TypeArguments } from './type-arguments.js'
 import { prefetchTypes } from './type-prefetch.js'
 import type { DecoratorInfo, PropertyInfo } from './types.js'
@@ -22,7 +23,7 @@ class ClassMembers {
 
   /** The own members of each class, without type arguments. */
   private readonly ownMembers = new Map<
-    ts.ClassDeclaration,
+    ts.ClassLikeDeclaration,
     readonly PropertyInfo[]
   >()
 
@@ -35,39 +36,131 @@ class ClassMembers {
   /**
    * Everything that a class and its parents declare, from the farthest one, also
    * what is not part of the schema on its own but has decorators that count.
-   * There are no members, not even its own ones, if the parent is an expression
-   * without a symbol, like the call in `extends mixin(Base)`.
    * @param visited The subclasses, because the code may have a circle.
    */
   getMembers(
-    classNode: ts.ClassDeclaration,
+    classNode: ts.ClassLikeDeclaration,
     typeArguments: TypeArguments,
-    visited: ReadonlySet<ts.ClassDeclaration> = new Set()
+    visited: ReadonlySet<ts.ClassLikeDeclaration> = new Set()
   ): readonly PropertyInfo[] {
     if (visited.has(classNode)) return []
+    return [
+      ...this.getInheritedMembers(
+        classNode,
+        typeArguments,
+        new Set([...visited, classNode])
+      ),
+      ...this.getOwnMembers(classNode, typeArguments),
+    ]
+  }
 
-    const heritage = classNode.heritageClauses?.[0]
-    if (heritage?.token !== ts.SyntaxKind.ExtendsKeyword) {
-      return this.getOwnMembers(classNode, typeArguments)
-    }
-    const [parentType] = heritage.types
-    if (!parentType || !ts.isExpressionWithTypeArguments(parentType)) return []
+  private getInheritedMembers(
+    classNode: ts.ClassLikeDeclaration,
+    typeArguments: TypeArguments,
+    visited: ReadonlySet<ts.ClassLikeDeclaration>
+  ): readonly PropertyInfo[] {
+    const parentType = findParentType(classNode)
+    if (!parentType) return []
     const symbol = this.checker.getSymbolAtLocation(parentType.expression)
-    if (!symbol) return []
-
-    const parent = this.findParent(symbol)
-    const inherited = parent
-      ? this.getMembers(
+    const parent = symbol && this.findParent(symbol)
+    if (parent) {
+      return this.getMembers(
+        parent,
+        this.typeArguments.read(
           parent,
-          this.typeArguments.read(
-            parent,
-            parentType.typeArguments,
-            typeArguments
-          ),
-          new Set([...visited, classNode])
+          parentType.typeArguments,
+          typeArguments
+        ),
+        visited
+      )
+    }
+    // An expression without a name, like the call in `extends mixin(Base)`, or
+    // the constant that has its result
+    return !symbol || this.isProjectVariable(symbol)
+      ? this.sortParts(this.checker.getTypeAtLocation(parentType)).flatMap(
+          part => this.getMembersOfPart(part, classNode, typeArguments, visited)
         )
       : []
-    return [...inherited, ...this.getOwnMembers(classNode, typeArguments)]
+  }
+
+  private isProjectVariable(symbol: ts.Symbol): boolean {
+    const target = this.checker.resolveAlias(symbol)
+    return (
+      !!(target.flags & ts.SymbolFlags.Variable) && ts.isFromProject(target)
+    )
+  }
+
+  /**
+   * The types that the instances of a parent are made of. The class that a mixin
+   * creates goes after the ones that it extends.
+   */
+  private sortParts(instance: ts.Type): readonly ts.Type[] {
+    if (!instance.isIntersectionType()) return [instance]
+    const parts = instance.getTypes()
+    const isMixin = (part: ts.Type): boolean => {
+      const declaration = ts.findClassLikeDeclaration(part.getSymbol())
+      const parentType = declaration && findParentType(declaration)
+      const symbol =
+        parentType && this.checker.getSymbolAtLocation(parentType.expression)
+      return !!parentType && !(symbol && this.findParent(symbol))
+    }
+    const mixins = parts.filter(isMixin)
+    return [
+      ...parts.filter(part => !mixins.includes(part)),
+      ...mixins.reverse(),
+    ]
+  }
+
+  /**
+   * The members of a class or, if it is any other object, the properties that
+   * the checker knows, which have no decorators.
+   * @param classNode The class that inherits them.
+   */
+  private getMembersOfPart(
+    part: ts.Type,
+    classNode: ts.ClassLikeDeclaration,
+    typeArguments: TypeArguments,
+    visited: ReadonlySet<ts.ClassLikeDeclaration>
+  ): readonly PropertyInfo[] {
+    if (!part.isObjectType()) return []
+    const declaration = ts.findClassLikeDeclaration(part.getSymbol())
+    if (declaration) {
+      // A class inside a function also has the type parameters of the function
+      const names = part.isTypeReference()
+        ? part
+            .getTarget()
+            .getTypeParameters()
+            .map(parameter => parameter.getSymbol()?.name ?? '')
+        : []
+      return this.getMembers(
+        declaration,
+        this.typeArguments.readInstance(names, part, [], typeArguments),
+        visited
+      )
+    }
+
+    const { properties } = this.checker.getMembers(part)
+    const members = findVisibleMembers(properties)
+      .members.map(({ symbol, node }) => ({
+        symbol,
+        // The ones of a mapped type, like `Omit<Bar, 'id'>`, still know it
+        node: node ?? symbol.declarations[0]?.resolve(),
+      }))
+      .filter(({ node }) => !node || !NOT_PROPERTIES.has(node.kind))
+    const types = this.checker.getTypesOfProperties(
+      members.map(({ symbol }) => symbol)
+    )
+    return members.map(({ symbol, node }, index) => ({
+      name: symbol.name,
+      declaration: findParentType(classNode)!,
+      checkedType: types[index]!,
+      typeArguments,
+      owner: classNode,
+      decorators: [],
+      isOptional: !!(symbol.flags & ts.SymbolFlags.Optional),
+      isHidden: false,
+      description: node && ts.getJsDocText(node),
+    }))
   }
 
   /** The class that the name after `extends` refers to. */
@@ -87,7 +180,7 @@ class ClassMembers {
    * only once.
    */
   private getOwnMembers(
-    classNode: ts.ClassDeclaration,
+    classNode: ts.ClassLikeDeclaration,
     typeArguments: TypeArguments
   ): readonly PropertyInfo[] {
     if (typeArguments.size > 0) {
@@ -103,7 +196,7 @@ class ClassMembers {
   }
 
   private describeOwnMembers(
-    classNode: ts.ClassDeclaration,
+    classNode: ts.ClassLikeDeclaration,
     typeArguments: TypeArguments
   ): PropertyInfo[] {
     this.prefetchTypes(classNode)
@@ -112,6 +205,7 @@ class ClassMembers {
     return members.flatMap(getDeclaredMembers).map(declaration => ({
       name: declaration.name.text,
       declaration,
+      typeNode: declaration.type,
       typeArguments,
       owner: classNode,
       decorators: readMemberDecorators(declaration, members),
@@ -127,9 +221,9 @@ class ClassMembers {
    * Asks for every type the class needs at once instead of one by one. The other
    * classes of the same file are included, as they tend to be used together.
    */
-  private prefetchTypes(classNode: ts.ClassDeclaration): void {
+  private prefetchTypes(classNode: ts.ClassLikeDeclaration): void {
     const sourceFile = classNode.getSourceFile()
-    const classes = new Set([classNode])
+    const classes = new Set<ts.ClassLikeDeclaration>([classNode])
     if (
       !sourceFile.isDeclarationFile &&
       !this.prefetchedFiles.has(sourceFile)
@@ -159,6 +253,18 @@ class ClassMembers {
         .flatMap(findArgumentsWithType)
     )
   }
+}
+
+/** What a class extends, which may be any expression. */
+function findParentType({
+  heritageClauses,
+}: ts.ClassLikeDeclaration): ts.ExpressionWithTypeArguments | undefined {
+  const heritage = heritageClauses?.[0]
+  if (heritage?.token !== ts.SyntaxKind.ExtendsKeyword) return undefined
+  const [parentType] = heritage.types
+  return parentType && ts.isExpressionWithTypeArguments(parentType)
+    ? parentType
+    : undefined
 }
 
 const hasTextName = (name: ts.Node): name is ts.Identifier | ts.StringLiteral =>
@@ -193,6 +299,14 @@ function getDeclaredProperties(member: ts.ClassElement): DeclaredProperty[] {
     hasTextName(declaration.name)
   )
 }
+
+/** What is not part of a schema without the `@Expose()` of its class. */
+const NOT_PROPERTIES: ReadonlySet<ts.SyntaxKind> = new Set([
+  ts.SyntaxKind.GetAccessor,
+  ts.SyntaxKind.SetAccessor,
+  ts.SyntaxKind.MethodDeclaration,
+  ts.SyntaxKind.MethodSignature,
+])
 
 /** The same with the getters, which only count with `@Expose()`. */
 const getDeclaredMembers = (member: ts.ClassElement): DeclaredMember[] =>

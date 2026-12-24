@@ -1,4 +1,5 @@
 import type * as ts from './compiler/index.js'
+import { AliasReader } from './alias-reader.js'
 import { findClass } from './class-finder.js'
 import { ClassMembers, readDecorators } from './class-members.js'
 import { ConstantReader } from './constant-reader.js'
@@ -6,12 +7,15 @@ import { DecoratorReader } from './decorator-reader.js'
 import { DecoratorWarnings } from './decorator-warnings.js'
 import { EnumReader } from './enum-reader.js'
 import { ExposureReader } from './exposure-reader.js'
+import { GivenTypeArgumentReader } from './given-type-arguments.js'
+import type { GivenTypeArguments } from './given-type-arguments.js'
 import { PropertyRules } from './property-rules.js'
-import { createReference } from './schemas.js'
+import { createReference, resolveUnions } from './schemas.js'
 import type { Schema } from './schemas.js'
 import { TransformCalls } from './transform-calls.js'
 import { NO_TYPE_ARGUMENTS, TypeArgumentReader } from './type-arguments.js'
-import type { TypeArguments } from './type-arguments.js'
+import type { ClassInstance, TypeArguments } from './type-arguments.js'
+import { TypeComparer } from './type-comparer.js'
 import { TypeSchemas } from './type-schemas.js'
 import type { TypeScope } from './type-schemas.js'
 import type {
@@ -35,7 +39,11 @@ class SchemaBuilder {
 
   private readonly members: ClassMembers
 
+  private readonly comparer: TypeComparer
+
   private readonly transformCalls: TransformCalls
+
+  private readonly givenTypeArguments: GivenTypeArgumentReader
 
   private readonly propertyRules: PropertyRules
 
@@ -49,8 +57,13 @@ class SchemaBuilder {
     Map<ts.ClassDeclaration, readonly SchemaProperty[]>
   >()
 
-  constructor({ checker, sources }: ts.Project) {
+  /**
+   * @param ambiguousClasses The ones that `TransformCalls` has already warned
+   * about, which the next project does not have to repeat.
+   */
+  constructor({ checker, sources }: ts.Project, ambiguousClasses: Set<string>) {
     const typeArguments = new TypeArgumentReader(checker)
+    const aliases = new AliasReader(checker, typeArguments)
     const constants = new ConstantReader(checker)
     const enums = new EnumReader(checker)
     // The same one for all the decorators, because it remembers its warnings
@@ -58,12 +71,31 @@ class SchemaBuilder {
 
     this.sources = sources
     this.members = new ClassMembers(checker, sources, typeArguments)
-    this.transformCalls = new TransformCalls(sources, typeArguments)
+    this.comparer = new TypeComparer(checker)
+    this.transformCalls = new TransformCalls(
+      checker,
+      sources,
+      constants,
+      typeArguments,
+      this.comparer,
+      aliases,
+      ambiguousClasses
+    )
+    this.givenTypeArguments = new GivenTypeArgumentReader(
+      checker,
+      sources,
+      typeArguments
+    )
     this.propertyRules = new PropertyRules(
       new ExposureReader(constants, warnings)
     )
-    this.types = new TypeSchemas(checker, sources, enums, (...args) =>
-      this.describeClass(...args)
+    this.types = new TypeSchemas(
+      checker,
+      enums,
+      aliases,
+      typeArguments,
+      this.comparer,
+      (...args) => this.describeClass(...args)
     )
     this.validationRules = new ValidationRules(
       new DecoratorReader(constants, enums, warnings),
@@ -79,12 +111,23 @@ class SchemaBuilder {
     return findClass(this.sources, cls, filePath)
   }
 
-  /** What the type parameters of a class given to `transform` mean. */
-  findTypeArguments(
-    className: string,
-    classNode: ts.ClassDeclaration
-  ): TypeArguments {
-    return this.transformCalls.findTypeArguments(className, classNode)
+  /**
+   * What the type parameters of a class given to `transform` mean, according to
+   * the calls in the sources.
+   */
+  findTypeArguments(classNode: ts.ClassDeclaration): TypeArguments {
+    return this.transformCalls.findTypeArguments(classNode)
+  }
+
+  /**
+   * The same, according to the option `typeArguments`.
+   * @throws If they are not the ones that the class needs.
+   */
+  readTypeArguments(
+    classNode: ts.ClassDeclaration,
+    classes: readonly Function[]
+  ): GivenTypeArguments {
+    return this.givenTypeArguments.read(classNode, classes)
   }
 
   /** Builds a new schema, which shares nothing with the ones built before. */
@@ -94,21 +137,24 @@ class SchemaBuilder {
     direction: Direction | undefined
   ): SchemaType {
     const expanded = { count: 0 }
-    return this.describeProperties(
+    const schema = this.describeProperties(
       classNode,
       typeArguments,
       direction,
       ({ owner, typeArguments }) => ({
         direction,
         typeArguments,
-        owner,
+        owner: { declaration: owner, typeArguments },
         building: classNode,
-        classes: new Set(),
+        classes: [],
         objects: [],
         aliases: [],
+        instances: [],
         expanded,
       })
-    ) as SchemaType
+    )
+    resolveUnions(schema)
+    return schema as SchemaType
   }
 
   /**
@@ -117,28 +163,31 @@ class SchemaBuilder {
    */
   private describeClass(
     declaration: ts.ClassDeclaration,
-    scope: TypeScope,
-    typeArguments: TypeArguments = NO_TYPE_ARGUMENTS
+    typeArguments: TypeArguments,
+    scope: TypeScope
   ): Schema {
     if (!declaration.name) return { type: 'object' }
 
-    const { classes } = scope
-    if (classes.has(declaration)) return createReference(declaration.name.text)
-
-    classes.add(declaration)
-    const schema = this.describeProperties(
+    const instance: ClassInstance = { declaration, typeArguments }
+    if (
+      scope.classes.some(other => this.comparer.isSameInstance(other, instance))
+    ) {
+      return createReference(declaration.name.text)
+    }
+    const classes = [...scope.classes, instance]
+    return this.describeProperties(
       declaration,
       typeArguments,
       scope.direction,
       ({ owner, typeArguments }) => ({
         ...scope,
         typeArguments,
-        owner,
+        owner: { declaration: owner, typeArguments },
         building: declaration,
+        classes,
+        instances: [],
       })
     )
-    classes.delete(declaration)
-    return schema
   }
 
   /** Describes an object with the properties of a class. */
@@ -166,9 +215,9 @@ class SchemaBuilder {
   }
 
   private describeProperty(property: SchemaProperty, scope: TypeScope): Schema {
-    const { declaration, isOptional, description } = property
+    const { declaration, typeNode, checkedType, description } = property
     const schema = this.types.describe(
-      { node: declaration, type: declaration.type, isOptional },
+      { node: declaration, type: typeNode, checkedType },
       scope
     )
     schema.description = description

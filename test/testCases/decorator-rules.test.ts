@@ -14,14 +14,18 @@ import {
 const DECORATORS = `
   const rule = (...args: any[]): any => () => {}
   const Min = rule, Max = rule, MinLength = rule, Length = rule
-  const Matches = rule, IsIn = rule`
+  const Matches = rule, IsIn = rule, IsNotIn = rule, IsEnum = rule
+  const IsPositive = rule, IsInt = rule, IsNumber = rule, MaxLength = rule
+  const IsNotEmpty = rule, ArrayNotEmpty = rule, IsOptional = rule
+  const ArrayMinSize = rule, ArrayMaxSize = rule`
 
 /** Transforms the class `Sample` twice, and returns what it warned about. */
 function transformSample(code: string): {
   properties: Record<string, any>
+  required: string[]
   warnings: string[]
 } {
-  const [properties, warnings] = runInProject(
+  const [{ properties, required }, warnings] = runInProject(
     {
       'tsconfig.json':
         '{ "compilerOptions": { "strict": true, "experimentalDecorators": true } }',
@@ -30,10 +34,10 @@ function transformSample(code: string): {
     `const warnings = []
      console.warn = text => warnings.push(text)
      transform(class Sample {})
-     print(transform(class Sample {}).schema.properties)
+     print(transform(class Sample {}).schema)
      print(warnings)`
   )
-  return { properties, warnings }
+  return { properties, required, warnings }
 }
 
 describe('Arguments of the decorators', () => {
@@ -116,39 +120,14 @@ describe('Decorators of a nullable property', () => {
 })
 
 describe('Decorators of a union', () => {
-  test('should keep every type that they accept', () => {
+  test('should have the first type that they accept', () => {
     const text = { type: 'string', minLength: 2 }
 
     assert.deepStrictEqual(schemaOf(UnionsOfArrays).properties, {
-      lists: {
-        anyOf: [
-          { type: 'array', items: { type: 'string' } },
-          { type: 'array', items: { type: 'number' } },
-        ],
-      },
-      nullable: {
-        anyOf: [
-          { type: 'array', items: { type: 'string' } },
-          {
-            type: 'array',
-            prefixItems: [
-              { type: 'number', format: 'integer' },
-              { type: 'number', format: 'integer' },
-            ],
-            minItems: 2,
-            maxItems: 2,
-          },
-          { type: 'null' },
-        ],
-      },
+      lists: { type: 'array', items: { type: 'string' } },
+      nullable: { type: ['array', 'null'], items: { type: 'string' } },
       onlyList: { type: 'array', items: { type: 'string' } },
-      limited: {
-        anyOf: [
-          { type: 'array', items: text },
-          { type: 'array', prefixItems: [text], minItems: 1, maxItems: 1 },
-        ],
-        minItems: 1,
-      },
+      limited: { type: 'array', items: text, minItems: 1 },
       // Equal once the decorator says what their items are
       texts: { type: 'array', items: { type: 'string' } },
       numbers: {
@@ -229,5 +208,129 @@ describe('Formats and patterns', () => {
     assert.strictEqual(warnings.length, 5)
     assert.match(warnings[0]!, /Sample\.literal: @Matches\(\) has the flag "i"/)
     assert.match(warnings[4]!, /Sample\.sets: @Matches\(\) has the flag "v"/)
+  })
+})
+
+describe('Several rules for the same keyword', () => {
+  /** Writes the decorators in both orders. */
+  const schemasOf = (type: string, ...rules: string[]): any[] => {
+    const { properties, warnings } = transformSample(`
+      export class Sample {
+        ${rules.join(' ')} one: ${type}
+        ${[...rules].reverse().join(' ')} other: ${type}
+      }`)
+    assert.deepStrictEqual(warnings, [])
+    return [properties.one, properties.other]
+  }
+
+  test('should apply the strictest one in any order', () => {
+    const list = { type: 'array', items: { type: 'string' } }
+    const text = { type: 'string' }
+    const number = { type: 'number', format: 'integer' }
+    const cases: [type: string, rules: string[], expected: object][] = [
+      [
+        'string[]',
+        ['@ArrayMinSize(3)', '@ArrayNotEmpty()'],
+        { ...list, minItems: 3 },
+      ],
+      [
+        'string[]',
+        ['@ArrayMinSize(0)', '@ArrayNotEmpty()'],
+        { ...list, minItems: 1 },
+      ],
+      [
+        'string[]',
+        ['@ArrayMaxSize(5)', '@ArrayMaxSize(2)'],
+        { ...list, maxItems: 2 },
+      ],
+      [
+        'string',
+        ['@Length(2, 10)', '@MinLength(4)', '@MaxLength(20)'],
+        { ...text, minLength: 4, maxLength: 10 },
+      ],
+      ['string', ['@IsNotEmpty()', '@MinLength(4)'], { ...text, minLength: 4 }],
+      [
+        'number',
+        ['@Min(5)', '@Min(1)', '@Max(7)', '@Max(9)'],
+        { ...number, minimum: 5, maximum: 7 },
+      ],
+      [
+        'number',
+        ['@Min(5)', '@IsPositive()'],
+        { ...number, minimum: 5, exclusiveMinimum: 0 },
+      ],
+      [
+        'number',
+        ['@IsInt()', '@IsNumber()'],
+        { type: 'integer', format: 'int32' },
+      ],
+      [
+        'string',
+        ["@IsIn(['a', 'b'])", "@IsIn(['b', 'c'])"],
+        { ...text, enum: ['b'] },
+      ],
+      [
+        'string[]',
+        ['@MinLength(3, { each: true })', '@MinLength(2, { each: true })'],
+        { type: 'array', items: { ...text, minLength: 3 } },
+      ],
+    ]
+    for (const [type, rules, expected] of cases) {
+      const name = rules.join(' ')
+      for (const schema of schemasOf(type, ...rules)) {
+        assert.deepStrictEqual(schema, expected, name)
+      }
+    }
+  })
+
+  test('should not require an optional property in any order', () => {
+    const { required } = transformSample(`
+      export class Sample {
+        @IsOptional() @IsNotEmpty() first: string
+        @IsNotEmpty() @IsOptional() last: string
+        @IsOptional() @ArrayNotEmpty() list: string[]
+        @ArrayNotEmpty() @IsOptional() listLast: string[]
+        @IsNotEmpty() required?: string
+        @ArrayNotEmpty() requiredList?: string[]
+      }`)
+    assert.deepStrictEqual(required, ['required', 'requiredList'])
+  })
+
+  test('should forbid the values of every rule', () => {
+    const [one, other] = schemasOf(
+      'string',
+      "@IsNotIn(['a'])",
+      "@IsNotIn(['b', 'a'])"
+    )
+    assert.deepStrictEqual(one.not.enum, ['a', 'b'])
+    assert.deepStrictEqual(other.not.enum, ['b', 'a'])
+  })
+})
+
+describe('An enum that cannot be read', () => {
+  test('should be omitted with a warning, like a list', () => {
+    const { properties, warnings } = transformSample(`
+      enum Color { Red = 'red' }
+      declare function load(): any
+      export class Sample {
+        @IsEnum(load()) color: string
+        @IsIn(load()) list: string
+        @IsEnum(Color) known: string
+      }`)
+
+    assert.deepStrictEqual(properties, {
+      color: { type: 'string' },
+      list: { type: 'string' },
+      known: { type: 'string', enum: ['red'] },
+    })
+    assert.strictEqual(warnings.length, 2)
+    assert.match(
+      warnings[0]!,
+      /Sample\.color: @IsEnum\(\) .* so "enum" is omitted/
+    )
+    assert.strictEqual(
+      warnings[1],
+      warnings[0]!.replace('color', 'list').replace('IsEnum', 'IsIn')
+    )
   })
 })

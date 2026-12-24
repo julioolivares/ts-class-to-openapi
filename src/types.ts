@@ -39,11 +39,21 @@ type Direction = 'input' | 'output'
 interface PropertyInfo {
   /** The name of the property */
   name: string
-  /** What declares it: a property, a parameter of the constructor or a getter */
+  /**
+   * What declares it: a property, a parameter of the constructor or a getter. Or
+   * what the class extends, if it has no class with a name to look at
+   */
   declaration:
-    ts.PropertyDeclaration | ts.ParameterDeclaration | ts.GetAccessorDeclaration
+    | ts.PropertyDeclaration
+    | ts.ParameterDeclaration
+    | ts.GetAccessorDeclaration
+    | ts.ExpressionWithTypeArguments
+  /** How its type is written, unless it is inferred */
+  typeNode?: ts.TypeNode | undefined
+  /** Its type, if the declaration does not say it */
+  checkedType?: ts.Type
   /** The class that declares it, which may be a parent of the one described */
-  owner: ts.ClassDeclaration
+  owner: ts.ClassLikeDeclaration
   /** Meaning of the type parameters of that class, by name */
   typeArguments: TypeArguments
   /** Array of decorators applied to this property */
@@ -65,13 +75,12 @@ interface SchemaProperty extends PropertyInfo {
   key: string
   /** Whether it is always there, unless it is optional */
   canBeRequired: boolean
-  /** Whether the rules come from more than one parent, so all of them apply */
-  hasSeveralParents: boolean
 }
 
 /**
- * Configuration options of `transform`. `direction` and `sourceOptions` belong
- * to each call. Of the rest, only the ones given in the first call are used.
+ * Configuration options of `transform`. `direction`, `typeArguments` and
+ * `sourceOptions` belong to each call. Of the rest, only the ones given in the
+ * first call are used.
  * @interface TransformerOptions
  */
 interface TransformerOptions {
@@ -94,6 +103,13 @@ interface TransformerOptions {
    * `@Exclude()` without `toClassOnly` or `toPlainOnly` apply.
    */
   direction?: 'input' | 'output'
+
+  /**
+   * What the type parameters of a generic class mean in this call: classes, or
+   * `String`, `Number`, `Boolean` and `Date` for those types. The ones that are
+   * missing use their default. Without it, the calls in the sources decide.
+   */
+  typeArguments?: readonly (abstract new (...args: any[]) => unknown)[]
 
   /** Options related to the source of the class being transformed */
   sourceOptions?:

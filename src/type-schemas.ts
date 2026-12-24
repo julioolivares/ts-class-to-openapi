@@ -1,6 +1,13 @@
 import * as ts from './compiler/index.js'
+import type { AliasedCode, AliasReader, ScopedCode } from './alias-reader.js'
 import type { EnumReader } from './enum-reader.js'
-import { isPrimitiveName, isUploadFileOrDtoName } from './primitives.js'
+import { findVisibleMembers } from './object-members.js'
+import type { ObjectMember } from './object-members.js'
+import {
+  isBinaryName,
+  isPrimitiveName,
+  isUploadFileOrDtoName,
+} from './primitives.js'
 import {
   combine,
   createArray,
@@ -14,7 +21,13 @@ import {
 } from './schemas.js'
 import type { Schema, TupleElement } from './schemas.js'
 import { NO_TYPE_ARGUMENTS } from './type-arguments.js'
-import type { TypeArgument, TypeArguments } from './type-arguments.js'
+import type {
+  ClassInstance,
+  TypeArgument,
+  TypeArgumentReader,
+  TypeArguments,
+} from './type-arguments.js'
+import type { ScopedType, TypeComparer } from './type-comparer.js'
 import {
   getArrayElement,
   getLiteralValue,
@@ -37,33 +50,33 @@ import type { Direction } from './types.js'
  */
 const MAX_EXPANDED_OBJECTS = 2000
 
-/** How many times a generic type may contain itself with other arguments. */
+/** How many times a generic type may contain itself with bigger arguments. */
 const MAX_NESTED_INSTANCES = 3
 
 const INDEX_KEYS = ts.TypeFlags.String | ts.TypeFlags.Number
-
-const PROPERTY_FLAGS =
-  ts.SymbolFlags.Property |
-  ts.SymbolFlags.GetAccessor |
-  ts.SymbolFlags.SetAccessor
 
 /** The place of a type inside the schema that is being built. */
 interface TypeScope {
   /** What the type parameters of the class mean. */
   readonly typeArguments: TypeArguments
   /** The class that declares the property. */
-  readonly owner: ts.ClassDeclaration
+  readonly owner: ClassInstance
   /** The class whose schema has the property, which may be a subclass. */
   readonly building: ts.ClassDeclaration
   /**
    * The classes that contain this type, except for the one that the whole schema
    * is for. That one is described again the first time that it is inside another.
    */
-  readonly classes: Set<ts.ClassDeclaration>
+  readonly classes: readonly ClassInstance[]
   /** The interfaces and other objects that contain this type. */
-  readonly objects: ts.ObjectType[]
+  readonly objects: readonly ScopedType[]
   /** The type aliases that contain this type. */
   readonly aliases: ts.Symbol[]
+  /**
+   * The unions, arrays and tuples that contain this type, unless there is an
+   * object or a class between them, which already have their own limits.
+   */
+  readonly instances: readonly ScopedType[]
   /** The same one for every class inside the schema. */
   readonly direction: Direction | undefined
   /** Shared by the whole schema. */
@@ -73,12 +86,13 @@ interface TypeScope {
 /** Builds the schema of a class, or a reference if it contains itself. */
 type ClassDescriber = (
   declaration: ts.ClassDeclaration,
-  scope: TypeScope,
-  typeArguments?: TypeArguments
+  typeArguments: TypeArguments,
+  scope: TypeScope
 ) => Schema
 
-const removeArraySuffix = (name: string): string =>
-  name.replace(/\[\]$/, '').trim()
+/** Any object, inside this many arrays. */
+const createUnknown = (levels: number): Schema =>
+  levels > 0 ? createArray([createUnknown(levels - 1)]) : createGenericObject()
 
 const includesNull = (type: ts.Type): boolean =>
   type.isUnionType() &&
@@ -87,42 +101,55 @@ const includesNull = (type: ts.Type): boolean =>
 const hasNull = (alternatives: readonly Schema[]): boolean =>
   alternatives.some(({ type }) => type === 'null')
 
-/** Whether a property is part of the JSON of an object. */
-function isVisible(symbol: ts.Symbol, node: ts.Node | undefined): boolean {
-  // Names that are a symbol, like `[Symbol.iterator]`, or private, like `#id`
-  if (/^__[@#]/.test(symbol.escapedName)) return false
-  if (!node) return true
-  const { kind, modifiers } = node as ts.PropertyDeclaration
-  return (
-    (kind as ts.SyntaxKind) !== ts.SyntaxKind.MethodSignature &&
-    (kind as ts.SyntaxKind) !== ts.SyntaxKind.MethodDeclaration &&
-    !ts.isHidden(modifiers)
-  )
+/** The code of a type at the place that a scope describes. */
+const scopeCode = (
+  node: ts.TypeNode,
+  { typeArguments }: TypeScope
+): ScopedCode => ({ node, typeArguments })
+
+/** The code of a part of a type. */
+const getPart = (
+  code: ScopedCode | undefined,
+  node: ts.TypeNode | undefined
+): ScopedCode | undefined => code && node && { ...code, node }
+
+/** The code of an object and, if it is a `Record`, the one of its values. */
+interface ObjectCode {
+  readonly object: ScopedCode | undefined
+  readonly values: ScopedCode | undefined
 }
 
-/** Properties made by a mapped type may have no declaration. */
-interface ObjectMember {
-  readonly symbol: ts.Symbol
-  readonly node: ts.Node | undefined
-}
+/** How the type of a member of an interface or an inline object is written. */
+const getMemberType = (node: ts.Node | undefined): ts.TypeNode | undefined =>
+  node &&
+  (ts.isPropertySignatureDeclaration(node) ||
+    ts.isIndexSignatureDeclaration(node))
+    ? node.type
+    : undefined
 
-/** The ones that are part of the JSON of an object, with their declaration. */
-const findVisibleMembers = (properties: readonly ts.Symbol[]): ObjectMember[] =>
-  properties.flatMap(symbol => {
-    const node = symbol.valueDeclaration?.resolve()
-    return isVisible(symbol, node) ? { symbol, node } : []
-  })
+/**
+ * What the types made by the same generic type have in common: the alias or, if
+ * the type does not have it, being an array or a tuple.
+ */
+const getGenericType = (type: ts.Type): ts.Symbol | ts.Type | undefined =>
+  type.getAliasSymbol() ??
+  (type.isTypeReference() ? type.getTarget() : undefined)
 
-/** How the type of a property of an interface is written. */
-const getPropertyCode = (node: ts.Node | undefined): ts.TypeNode | undefined =>
-  node && ts.isPropertySignatureDeclaration(node) ? node.type : undefined
-
-const warnTooManyObjects = (classNode: ts.ClassDeclaration): void =>
+/**
+ * Counts one more object of a schema, and returns whether it still fits.
+ * @param kind What there are too many of, for the warning.
+ */
+function countObject({ building, expanded }: TypeScope, kind: string): boolean {
+  if (expanded.count > MAX_EXPANDED_OBJECTS) return false
+  expanded.count++
+  if (expanded.count <= MAX_EXPANDED_OBJECTS) return true
   console.warn(
-    `[ts-class-to-openapi] ${classNode.name?.text ?? 'default'}: it has ` +
-      `more than ${MAX_EXPANDED_OBJECTS} nested objects that are not a ` +
-      'class, so the rest have no properties'
+    `[ts-class-to-openapi] ${building.name?.text ?? 'default'}: it has ` +
+      `more than ${MAX_EXPANDED_OBJECTS} nested ${kind}, so the rest have no ` +
+      'properties'
   )
+  return false
+}
 
 /**
  * Turns types into schemas.
@@ -141,23 +168,28 @@ class TypeSchemas {
 
   constructor(
     private readonly checker: ts.CachedChecker,
-    private readonly sources: ts.SourceIndex,
     private readonly enums: EnumReader,
+    private readonly aliases: AliasReader,
+    private readonly typeArguments: TypeArgumentReader,
+    private readonly comparer: TypeComparer,
     private readonly describeClass: ClassDescriber
   ) {}
 
   /** Describes the type of a property of a class. */
-  describe({ node, type, isOptional }: TypeSource, scope: TypeScope): Schema {
+  describe({ node, type, checkedType }: TypeSource, scope: TypeScope): Schema {
     if (!type) {
-      return combine(this.fromType(this.checker.getTypeAtLocation(node), scope))
+      return combine(
+        this.fromType(
+          checkedType ?? this.checker.getTypeAtLocation(node),
+          scope
+        )
+      )
     }
     if (!this.ordinaryTypes.has(type)) {
-      // With `strictNullChecks`, an optional property is a union with `undefined`
-      const isUnion = !!isOptional && this.checker.strictNullChecks
-      const schemas = this.fromGenericProperty(type, scope, isUnion)
+      const schemas = this.fromGenericProperty(type, scope)
       if (schemas) return combine(schemas)
       // In a generic class it depends on what its type parameters mean
-      if (!scope.owner.typeParameters) this.ordinaryTypes.add(type)
+      if (!scope.owner.declaration.typeParameters) this.ordinaryTypes.add(type)
     }
     return combine(this.fromNode(type, scope))
   }
@@ -185,41 +217,35 @@ class TypeSchemas {
     const type = this.checker.getTypeAtLocation(node)
     const declaration = ts.findClassDeclaration(type.getSymbol())
     return declaration
-      ? [
-          this.fromClass(
-            declaration,
-            scope,
-            this.createTypeArguments(type, declaration, scope)
-          ),
-        ]
+      ? [this.fromInstance(type, declaration, scope)]
       : this.fromType(type, scope)
   }
 
   /**
-   * Describes the properties that are only a type parameter, a generic type, or
-   * an array of one of them: `T`, `Page<User>`, `Partial<User>[]`.
+   * Describes the properties that are only a generic type that the project does
+   * not declare, a type parameter that means one, or an array of them:
+   * `Promise<User>`, `Partial<User>[]`.
    *
-   * Clients depend on what they return, although it is not what the type says:
-   * the schema of `User` for `Page<User>`, or the one of the items for a `T`
-   * that is an array. It only applies to these exact types. The same ones next
-   * to `null`, or inside any other type, mean what they say. So does the class
-   * that is the `T` of an optional property, which was any object.
+   * Clients depend on what they return, although it is not what the type says,
+   * like the schema of `User` for `Promise<User>`. It only applies to these exact
+   * types. The same ones next to `null`, or inside any other type, mean what they
+   * say.
    */
   private fromGenericProperty(
     node: ts.TypeNode,
-    scope: TypeScope,
-    isUnion: boolean
+    scope: TypeScope
   ): Schema[] | undefined {
     if (ts.isArrayTypeNode(node)) {
-      return this.fromGenericItems(node.elementType, scope, isUnion)
+      return this.fromGenericItems(node.elementType, scope)
     }
     const element = getArrayElement(node)
-    if (!element) return this.fromGenericType(node, scope, isUnion)
+    if (!element) return this.fromGenericType(node, scope)
     if (!ts.isTypeReferenceNode(node) || getReferenceName(node) !== 'Array') {
       return undefined
     }
-    // `Array<Page<User>>` has never been the same as `Page<User>[]`. It looks at
-    // the class `Page`, and `Array<Partial<User>>`, without one, is any object.
+    // `Array<Loaded<User>>` has never been the same as `Loaded<User>[]`. It looks
+    // at the class `Loaded`, and `Array<Partial<User>>`, without one, is any
+    // object.
     if (this.findClassArgument(element)) {
       const items = this.fromGenericClass(element, scope)
       if (items) return [createArray(items)]
@@ -234,48 +260,64 @@ class TypeSchemas {
   /** Describes the array of such a type, by the type of its elements. */
   private fromGenericItems(
     element: ts.TypeNode,
-    scope: TypeScope,
-    isUnion = false
+    scope: TypeScope
   ): Schema[] | undefined {
-    const parameter = this.findParameter(element)
-    if (parameter && scope.typeArguments.get(parameter)?.text?.endsWith('[]')) {
-      // Nobody reads an array inside another one
-      return [createArray([createGenericObject()])]
-    }
-    const items = this.fromGenericType(element, scope, isUnion)
+    const items = this.fromGenericType(element, scope)
     return items && [createArray(items)]
   }
 
   /** Describes such a type, or nothing if it is any other one. */
   private fromGenericType(
     node: ts.TypeNode,
-    scope: TypeScope,
-    isUnion: boolean
+    scope: TypeScope
   ): Schema[] | undefined {
     const parameter = this.findParameter(node)
     if (parameter) {
       const argument = scope.typeArguments.get(parameter)
-      const text = argument ? argument.text : parameter
-      if (text === undefined || (isUnion && this.findClassNamed(text))) {
-        return undefined
-      }
-      // `Maybe<T>`, without `strictNullChecks`
-      const isNullable =
-        !this.checker.strictNullChecks && this.readCode(node).isNullable
-      return isNullable ? undefined : [this.fromText(text, scope)]
+      return argument?.unknownLevels === undefined
+        ? this.fromLibraryPrimitive(argument)
+        : [createUnknown(argument.unknownLevels)]
     }
 
     const argument = this.findClassArgument(node)
     if (!argument) return this.fromGenericClass(node, scope)
     const schemas = this.fromGenericClass(argument.node, scope) ?? [
-      this.fromClass(argument.declaration, scope),
+      this.fromInstance(
+        this.checker.getTypeAtLocation(argument.node),
+        argument.declaration,
+        scope,
+        scopeCode(argument.node, scope)
+      ),
     ]
     return includesNull(this.checker.getTypeAtLocation(node))
       ? [...schemas, { type: 'null' }]
-      : this.keepNull(schemas, node)
+      : this.keepNull(schemas, scopeCode(node, scope))
   }
 
-  /** A generic class, whose properties that are only `T` are any object. */
+  /**
+   * A type argument that is a primitive, although its code is a generic alias of
+   * a library, which is any object at every other place: `Prop<User, 'id'>`.
+   */
+  private fromLibraryPrimitive(
+    argument: TypeArgument | undefined
+  ): Schema[] | undefined {
+    if (!argument || !('node' in argument.meaning)) return undefined
+    const { node } = argument.meaning
+    const parameter = this.findParameter(node)
+    if (parameter) {
+      return this.fromLibraryPrimitive(argument.typeArguments.get(parameter))
+    }
+    if (!ts.isTypeReferenceNode(node) || !node.typeArguments) return undefined
+    const name = this.checker.typeToString(this.checker.getTypeAtLocation(node))
+    if (!isPrimitiveName(name)) return undefined
+    const symbol = this.aliases.resolveName(node)
+    return symbol && ts.isExternal(symbol) ? [createPrimitive(name)] : undefined
+  }
+
+  /**
+   * A generic class that the project does not declare. Its properties that are
+   * only `T` are any object.
+   */
   private fromGenericClass(
     node: ts.TypeNode,
     scope: TypeScope
@@ -289,7 +331,9 @@ class TypeSchemas {
         type &&
         others.length === 0 &&
         this.fromGenericClass(type, scope)
-      return schemas ? this.keepNull(schemas, inner) : undefined
+      return schemas
+        ? this.keepNull(schemas, scopeCode(inner, scope))
+        : undefined
     }
     // The names of the primitives do not need the checker
     const mayBeClass = ts.isTypeReferenceNode(inner)
@@ -300,15 +344,18 @@ class TypeSchemas {
 
     const type = this.checker.getTypeAtLocation(inner)
     const declaration = ts.findClassDeclaration(type.getSymbol())
-    if (!declaration?.typeParameters) return undefined
+    if (!declaration?.typeParameters || ts.isProjectClass(declaration)) {
+      return undefined
+    }
+    const code = scopeCode(inner, scope)
     const typeArguments = new Map(
-      [...this.createTypeArguments(type, declaration, scope, inner)].map(
-        ([name, argument]) => [name, { ...argument, text: name }]
+      [...this.readTypeArguments(type, declaration, scope, code)].map(
+        ([name, argument]) => [name, { ...argument, unknownLevels: 0 }]
       )
     )
     return this.keepNull(
-      [this.fromClass(declaration, scope, typeArguments)],
-      inner
+      [this.fromClass(declaration, typeArguments, scope)],
+      code
     )
   }
 
@@ -322,7 +369,23 @@ class TypeSchemas {
       : undefined
   }
 
-  /** The class of the first type argument: `User` in `Page<User>`. */
+  /** Whether a type is `any` or `unknown`, or a parameter that means it. */
+  private isUnknown(
+    node: ts.TypeNode,
+    { typeArguments }: Pick<TypeScope, 'typeArguments'>
+  ): boolean {
+    if (isAnyOrUnknown(node)) return true
+    const parameter =
+      typeArguments.size > 0 ? this.findParameter(node) : undefined
+    const argument = parameter && typeArguments.get(parameter)
+    if (!argument) return false
+    const { meaning } = argument
+    return 'node' in meaning
+      ? this.isUnknown(meaning.node, argument)
+      : !!(meaning.type.flags & ts.TypeFlags.AnyOrUnknown)
+  }
+
+  /** The class of the first type argument: `User` in `Promise<User>`. */
   private findClassArgument(
     node: ts.TypeNode
   ): { node: ts.TypeNode; declaration: ts.ClassDeclaration } | undefined {
@@ -334,7 +397,8 @@ class TypeSchemas {
       isUploadFile(argument) ||
       isUploadFileOrDtoName(getReferenceName(node)) ||
       this.checker.getTypeAtLocation(node).flags &
-        (ts.TypeFlags.Any | ts.TypeFlags.EnumLike)
+        (ts.TypeFlags.Any | ts.TypeFlags.EnumLike) ||
+      this.aliases.isProjectGeneric(node)
     ) {
       return undefined
     }
@@ -415,7 +479,7 @@ class TypeSchemas {
     const element = getArrayElement(node)
     return element
       ? [this.arrayOf(element, scope)]
-      : this.keepNull(this.fromName(node, scope), node)
+      : this.keepNull(this.fromName(node, scope), scopeCode(node, scope))
   }
 
   /** Describes what a name refers to, without the `null` of its code. */
@@ -434,8 +498,12 @@ class TypeSchemas {
     if (isUploadFileOrDtoName(name)) {
       return [createPrimitive(this.checker.typeToString(type))]
     }
+    const symbol = isBinaryName(name) && type.getSymbol()
+    if (symbol && ts.isExternal(symbol)) return [createPrimitive(name)]
     if (
-      typeArguments ? isUploadFile(typeArguments[0]) : isPrimitiveName(name)
+      typeArguments
+        ? isUploadFile(typeArguments[0]) && !this.aliases.isProjectGeneric(node)
+        : isPrimitiveName(name)
     ) {
       return includesNull(type)
         ? this.fromType(type, scope)
@@ -445,13 +513,7 @@ class TypeSchemas {
 
     const declaration = ts.findClassDeclaration(type.getSymbol())
     return declaration
-      ? [
-          this.fromClass(
-            declaration,
-            scope,
-            this.createTypeArguments(type, declaration, scope, node)
-          ),
-        ]
+      ? [this.fromInstance(type, declaration, scope, scopeCode(node, scope))]
       : this.fromDeclaration(node, type, scope)
   }
 
@@ -469,46 +531,11 @@ class TypeSchemas {
       : [createPrimitive('string')]
   }
 
-  /** The symbol that a name means, wherever it is imported from. */
-  private resolveName(node: ts.TypeReferenceNode): ts.Symbol | undefined {
-    const symbol = this.checker.getSymbolAtLocation(node.typeName)
-    return symbol && this.checker.resolveAlias(symbol)
-  }
-
-  /**
-   * Finds what the code says below its type aliases and its `null`. There is no
-   * node if it is a union of several types.
-   */
-  private readCode(
-    node: ts.TypeNode,
-    aliases: readonly ts.Symbol[] = []
-  ): { readonly node?: ts.TypeNode; readonly isNullable: boolean } {
-    const wrapped = getWrappedType(node)
-    if (wrapped) return this.readCode(wrapped, aliases)
-    if (isNullish(node)) return { isNullable: !hasNoValue(node) }
-
-    if (ts.isUnionTypeNode(node)) {
-      const parts = node.types.map(type => this.readCode(type, aliases))
-      const isNullable = parts.some(part => part.isNullable)
-      const others = parts.filter((_, index) => !isNullish(node.types[index]!))
-      return others.length === 1 ? { ...others[0], isNullable } : { isNullable }
-    }
-
-    const symbol = ts.isTypeReferenceNode(node) && this.resolveName(node)
-    const alias =
-      symbol && !ts.isExternal(symbol) && !aliases.includes(symbol)
-        ? ts.findTypeAlias(symbol)
-        : undefined
-    return symbol && alias
-      ? this.readCode(alias.type, [...aliases, symbol])
-      : { node, isNullable: false }
-  }
-
   /** Adds the `null` of the code if the checker does not have it. */
-  private keepNull(schemas: Schema[], node: ts.TypeNode): Schema[] {
+  private keepNull(schemas: Schema[], code: ScopedCode): Schema[] {
     return this.checker.strictNullChecks ||
       hasNull(schemas) ||
-      !this.readCode(node).isNullable
+      !this.aliases.readCode(code).isNullable
       ? schemas
       : [...schemas, { type: 'null' }]
   }
@@ -519,7 +546,7 @@ class TypeSchemas {
     type: ts.Type,
     scope: TypeScope
   ): Schema[] {
-    const symbol = this.resolveName(node)
+    const symbol = this.aliases.resolveName(node)
     if (!symbol) return this.fromType(type, scope)
 
     if (ts.isExternal(symbol)) {
@@ -535,7 +562,7 @@ class TypeSchemas {
 
     const alias = ts.findTypeAlias(symbol)
     if (!alias || alias.typeParameters) {
-      return this.fromType(type, scope, alias?.type)
+      return this.fromType(type, scope, scopeCode(node, scope))
     }
 
     // An alias that contains itself
@@ -558,7 +585,7 @@ class TypeSchemas {
       // Nobody says what the type parameter means
       const parameter = this.findParameter(value)
       const isUnknown =
-        isAnyOrUnknown(value) ||
+        this.isUnknown(value, scope) ||
         (!!parameter && !scope.typeArguments.has(parameter))
       return createDictionary(isUnknown || combine(this.fromNode(value, scope)))
     }
@@ -575,27 +602,6 @@ class TypeSchemas {
     }
   }
 
-  /**
-   * Describes what the text of a type argument says. The brackets of an array
-   * do not count: a property that is only `T` has the schema of the items.
-   */
-  private fromText(argument: string, scope: TypeScope): Schema {
-    const name = removeArraySuffix(argument)
-    if (isPrimitiveName(name)) return createPrimitive(name)
-    const declaration = this.findClassNamed(name)
-    return declaration
-      ? this.describeClass(declaration, scope)
-      : createGenericObject()
-  }
-
-  /** The first class with the name that the text of a type argument says. */
-  private findClassNamed(argument: string): ts.ClassDeclaration | undefined {
-    const name = removeArraySuffix(argument)
-    return isPrimitiveName(name)
-      ? undefined
-      : this.sources.findClasses(name)[0]?.node
-  }
-
   /** Describes what a type parameter means, or any object if nobody says it. */
   private fromParameter(name: string | undefined, scope: TypeScope): Schema[] {
     const argument = name && scope.typeArguments.get(name)
@@ -606,31 +612,69 @@ class TypeSchemas {
       : this.fromType(meaning.type, { ...scope, typeArguments })
   }
 
+  /** Describes a type that is an instance of a class. */
+  private fromInstance(
+    type: ts.Type,
+    declaration: ts.ClassDeclaration,
+    scope: TypeScope,
+    code?: ScopedCode
+  ): Schema {
+    const typeArguments = this.readTypeArguments(type, declaration, scope, code)
+    return this.fromClass(declaration, typeArguments, scope)
+  }
+
   /** Describes an instance of a class, or refers to the one that contains it. */
   private fromClass(
     declaration: ts.ClassDeclaration,
-    scope: TypeScope,
-    typeArguments: TypeArguments = NO_TYPE_ARGUMENTS
+    typeArguments: TypeArguments,
+    scope: TypeScope
   ): Schema {
-    // `Page<Page<User>>`: a reference to `Page` would not say which one it is
-    if (
-      (declaration === scope.owner || scope.classes.has(declaration)) &&
-      [...typeArguments].some(entry => this.isOtherArgument(...entry))
-    ) {
-      return createGenericObject()
-    }
+    const { owner, building } = scope
+    const instance: ClassInstance = { declaration, typeArguments }
+    if (this.isTooDeep(instance, scope)) return createGenericObject()
     // Self-referencing property, handle as a reference to avoid infinite recursion
-    return declaration === scope.owner && scope.building.name
-      ? createReference(scope.building.name.text)
-      : this.describeClass(declaration, scope, typeArguments)
+    return building.name && this.comparer.isSameInstance(owner, instance)
+      ? createReference(building.name.text)
+      : this.describeClass(declaration, typeArguments, scope)
+  }
+
+  /**
+   * Whether a class is inside itself with other type arguments, and it is not
+   * worth describing it again.
+   */
+  private isTooDeep(instance: ClassInstance, scope: TypeScope): boolean {
+    const { declaration, typeArguments } = instance
+    const { classes, owner } = scope
+    // The class that has the property is not one of them if it is a parent, or
+    // the one that the whole schema is for
+    const isOwnerThere = classes.at(-1)?.declaration === owner.declaration
+    const containers = [...classes, ...(isOwnerThere ? [] : [owner])].filter(
+      container => container.declaration === declaration
+    )
+    if (containers.length === 0) return false
+    // A reference to a class of a package would not say which one it is
+    if (!ts.isProjectClass(declaration)) {
+      return [...typeArguments].some(entry => this.isOtherArgument(...entry))
+    }
+    if (
+      containers.some(other => this.comparer.isSameInstance(other, instance))
+    ) {
+      return false
+    }
+    const growth = this.comparer.countGrowth(instance, containers)
+    return (
+      growth >= MAX_NESTED_INSTANCES ||
+      // Several classes inside each other grow without a practical limit
+      (growth > 0 && !countObject(scope, 'generic classes'))
+    )
   }
 
   /** Whether a class gives its own type parameter another meaning. */
   private isOtherArgument(
     name: string,
-    { meaning, text }: TypeArgument
+    { meaning, unknownLevels }: TypeArgument
   ): boolean {
-    if (text !== undefined) return false
+    if (unknownLevels !== undefined) return false
     const type =
       'node' in meaning
         ? this.checker.getTypeAtLocation(meaning.node)
@@ -647,20 +691,21 @@ class TypeSchemas {
   private fromType(
     type: ts.Type,
     scope: TypeScope,
-    code?: ts.TypeNode
+    code?: ScopedCode
   ): Schema[] {
-    if (!code || this.checker.strictNullChecks) {
+    const isSimple = !type.isUnionType() && !type.isObjectType()
+    if (!code || (this.checker.strictNullChecks && isSimple)) {
       return this.fromCheckedType(type, scope)
     }
-    const { node } = this.readCode(code)
-    return this.keepNull(this.fromCheckedType(type, scope, node), code)
+    const written = this.aliases.readCode(code)
+    return this.keepNull(this.fromCheckedType(type, scope, written), code)
   }
 
   /** The same, without the `null` that only the code has. */
   private fromCheckedType(
     type: ts.Type,
     scope: TypeScope,
-    code?: ts.TypeNode
+    written?: AliasedCode
   ): Schema[] {
     const { flags } = type
     const { TypeFlags } = ts
@@ -675,11 +720,25 @@ class TypeSchemas {
       if (values.length > 0) return [createEnumOfType(values)]
     }
     if (type.isUnionType()) {
-      return type
-        .getTypes()
-        .flatMap(part =>
-          this.fromType(this.findPrimitivePart(part) ?? part, scope)
-        )
+      const inside = this.enterInstance(type, scope)
+      if (!inside) return [createGenericObject()]
+      const parts = type.getTypes()
+      // The order only counts if any of them is an object
+      const code = parts.every(({ flags }) => flags & TypeFlags.Primitive)
+        ? undefined
+        : (written?.code ?? written?.first)
+      const first = code && this.findPart(parts, scope, code)
+      // `boolean` is not one of the parts, but `true` and `false`
+      const keyword = code && KEYWORD_TYPE_NAMES.get(code.node.kind)
+      return [
+        ...(keyword ? [createPrimitive(keyword)] : []),
+        ...(first ? this.fromType(first, inside, code) : []),
+        ...parts
+          .filter(part => part !== first)
+          .flatMap(part =>
+            this.fromType(this.findPrimitivePart(part) ?? part, inside)
+          ),
+      ]
     }
     if (
       type.isStringLiteralType() ||
@@ -700,17 +759,71 @@ class TypeSchemas {
       return this.fromParameter(type.getSymbol()?.name, scope)
     }
     return type.isObjectType()
-      ? [this.fromObject(type, scope, code)]
+      ? [this.fromObject(type, scope, written?.code)]
       : [createGenericObject()]
+  }
+
+  /**
+   * The part of a union that some code means. The checker does not keep the
+   * order, so this is how to know which one is written first.
+   */
+  private findPart(
+    parts: readonly ts.Type[],
+    { typeArguments }: TypeScope,
+    code: ScopedCode
+  ): ts.Type | undefined {
+    const written: ScopedType = {
+      type: this.checker.getTypeAtLocation(code.node),
+      typeArguments: code.typeArguments ?? typeArguments,
+    }
+    return parts.find(type =>
+      this.comparer.isSame({ type, typeArguments }, written)
+    )
+  }
+
+  /**
+   * The scope of the parts of a union, an array or a tuple. There is none if an
+   * alias has made it inside itself, like `type Deep<T> = T | Deep<T>[]`, or if
+   * it grows without an end, like `type Grow<T> = T | Grow<T[]>[]`.
+   */
+  private enterInstance(
+    type: ts.Type,
+    scope: TypeScope
+  ): TypeScope | undefined {
+    const { instances, typeArguments } = scope
+    const instance: ScopedType = { type, typeArguments }
+    const inside = { ...scope, instances: [...instances, instance] }
+    if (instances.length === 0) return inside
+
+    // A union directly inside another may be the same one, like `Maybe<T>` if `T`
+    // is `string | null`. It is not inside itself, and it always ends.
+    const last = instances.findLastIndex(({ type }) => !type.isUnionType())
+    const containing = instances.slice(0, last + 1)
+    if (containing.some(other => this.comparer.isSame(other, instance))) {
+      return undefined
+    }
+
+    const generic = getGenericType(type)
+    const containers = instances.filter(
+      other => generic && getGenericType(other.type) === generic
+    )
+    const growth = this.comparer.countGrowth(instance, containers)
+    return growth < MAX_NESTED_INSTANCES &&
+      (growth === 0 || countObject(scope, 'generic types'))
+      ? inside
+      : undefined
   }
 
   /** Describes any type that is not a primitive, a literal or a union. */
   private fromObject(
     type: ts.ObjectType,
     scope: TypeScope,
-    code?: ts.TypeNode
+    code?: ScopedCode
   ): Schema {
-    if (type.isTupleType()) return this.fromTuple(type, scope, code)
+    if (type.isTupleType()) {
+      const inside = this.enterInstance(type, scope)
+      return inside ? this.fromTuple(type, inside, code) : createGenericObject()
+    }
 
     const symbol = type.getSymbol()
     if (!symbol) return createGenericObject()
@@ -721,10 +834,16 @@ class TypeSchemas {
       type.isTypeReference() &&
       (symbol.name === 'Array' || symbol.name === 'ReadonlyArray')
     ) {
+      const inside = this.enterInstance(type, scope)
+      if (!inside) return createGenericObject()
       const [element] = this.checker.getTypeArguments(type)
       return createArray(
         element
-          ? this.fromType(element, scope, code && getArrayElement(code))
+          ? this.fromType(
+              element,
+              inside,
+              getPart(code, code && getArrayElement(code.node))
+            )
           : []
       )
     }
@@ -740,11 +859,7 @@ class TypeSchemas {
       const { Class, Reference } = ts.ObjectFlags
       const declaration = ts.findClassDeclaration(symbol)
       return declaration && type.objectFlags & (Class | Reference)
-        ? this.fromClass(
-            declaration,
-            scope,
-            this.createTypeArguments(type, declaration, scope, code)
-          )
+        ? this.fromInstance(type, declaration, scope, code)
         : createGenericObject()
     }
 
@@ -757,40 +872,71 @@ class TypeSchemas {
    * What the type parameters of a class mean in one of its instances.
    * @param code The code of the type, which may have the type arguments.
    */
-  private createTypeArguments(
+  private readTypeArguments(
     type: ts.Type,
     declaration: ts.ClassDeclaration,
     { typeArguments }: TypeScope,
-    code?: ts.TypeNode
+    code?: ScopedCode
   ): TypeArguments {
-    if (!declaration.typeParameters || !type.isTypeReference()) {
-      return NO_TYPE_ARGUMENTS
-    }
-    const types = this.checker.getTypeArguments(type)
-    const nodes =
-      code && ts.isTypeReferenceNode(code) ? code.typeArguments : undefined
-    return new Map(
-      declaration.typeParameters.flatMap(({ name }, index) => {
-        const argument = types[index]
-        if (!argument) return []
-        // The arguments of an alias are not the ones of the class
-        const node = nodes?.[index]
-        const isSame = node && this.checker.getTypeAtLocation(node) === argument
-        const meaning = isSame ? { node } : { type: argument }
-        return [[name.text, { meaning, typeArguments }] as const]
-      })
+    const { typeParameters } = declaration
+    if (!typeParameters) return NO_TYPE_ARGUMENTS
+    // The type has neither the `null` that is written in them nor the order of
+    // their unions
+    const isIncomplete =
+      !this.checker.strictNullChecks ||
+      (type.isTypeReference() &&
+        this.checker.getTypeArguments(type).some(part => part.isUnionType()))
+    const written =
+      code && isIncomplete
+        ? this.readWrittenArguments(code, declaration)
+        : undefined
+    return (
+      written ??
+      this.typeArguments.readInstance(
+        typeParameters.map(({ name }) => name.text),
+        type,
+        code && ts.isTypeReferenceNode(code.node)
+          ? code.node.typeArguments
+          : undefined,
+        typeArguments
+      )
     )
+  }
+
+  /**
+   * The type arguments that the code gives to a class or an interface, below the
+   * aliases of the project: `User | null` for `type MaybePage<T> = Page<T | null>`.
+   */
+  private readWrittenArguments(
+    code: ScopedCode,
+    declaration: ts.ClassDeclaration | ts.InterfaceDeclaration
+  ): TypeArguments | undefined {
+    const { node, typeArguments } = this.aliases.readCode(code).code ?? {}
+    if (!node || !typeArguments || !ts.isTypeReferenceNode(node)) {
+      return undefined
+    }
+    const symbol = this.aliases.resolveName(node)
+    return symbol?.declarations.some(other => other.resolve() === declaration)
+      ? this.typeArguments.complete(
+          declaration,
+          (node.typeArguments ?? []).map(node => ({
+            meaning: { node },
+            typeArguments,
+          }))
+        )
+      : undefined
   }
 
   /** Describes a tuple whose elements only the checker knows. */
   private fromTuple(
     type: ts.TupleTypeReference,
     scope: TypeScope,
-    code?: ts.TypeNode
+    code?: ScopedCode
   ): Schema {
     const { elementFlags } = type.getTarget()
     const types = this.checker.getTypeArguments(type)
-    const nodes = code && ts.isTupleTypeNode(code) ? code.elements : undefined
+    const nodes =
+      code && ts.isTupleTypeNode(code.node) ? code.node.elements : undefined
     return createTuple(
       elementFlags.map((flags, index) => {
         const isRest = !!(flags & ts.ElementFlags.Variable)
@@ -799,9 +945,12 @@ class TypeSchemas {
           alternatives: this.fromType(
             types[index]!,
             scope,
-            node && isRest
-              ? getArrayElement(getWrappedType(node) ?? node)
-              : node
+            getPart(
+              code,
+              node && isRest
+                ? getArrayElement(getWrappedType(node) ?? node)
+                : node
+            )
           ),
           isOptional: !!(flags & ts.ElementFlags.Optional),
           isRest,
@@ -815,60 +964,60 @@ class TypeSchemas {
     type: ts.ObjectType,
     symbol: ts.Symbol,
     scope: TypeScope,
-    code?: ts.TypeNode
+    code?: ScopedCode
   ): Schema {
-    const { objects, expanded } = scope
-    const instances = objects.filter(other => other.getSymbol() === symbol)
+    const { objects, expanded, typeArguments } = scope
+    const object: ScopedType = { type, typeArguments }
+    const instances = objects.filter(other => other.type.getSymbol() === symbol)
     if (
-      instances.includes(type) ||
-      instances.length >= MAX_NESTED_INSTANCES ||
-      expanded.count > MAX_EXPANDED_OBJECTS
+      expanded.count > MAX_EXPANDED_OBJECTS ||
+      instances.some(other => this.comparer.isSame(other, object)) ||
+      (instances.length >= MAX_NESTED_INSTANCES &&
+        this.comparer.countGrowth(object, instances) >= MAX_NESTED_INSTANCES)
     ) {
       return createGenericObject()
     }
 
-    const { indexInfos, isCallable, ...members } = this.checker.getMembers(type)
+    const { properties, indexInfos, isCallable } = this.checker.getMembers(type)
     if (isCallable) return createGenericObject()
 
-    const properties = members.properties.filter(
-      ({ flags }) => flags & PROPERTY_FLAGS
-    )
-    const known = properties.filter(property => !ts.isExternal(property))
-    const visible = findVisibleMembers(known)
+    const { members, hasExternal } = findVisibleMembers(properties)
 
     // `[key: string]: T`. The keys of a JSON object are always strings.
     const index = indexInfos.find(({ keyType }) => keyType.flags & INDEX_KEYS)
-    if (visible.length === 0 && !index) return createGenericObject()
+    if (members.length === 0 && !index) return createGenericObject()
 
-    if (++expanded.count > MAX_EXPANDED_OBJECTS) {
-      warnTooManyObjects(scope.building)
+    if (!countObject(scope, 'objects that are not a class')) {
       return createGenericObject()
     }
     return this.describeMembers(
-      visible,
+      members,
       index,
       // Private properties and the ones of a package are not described
-      known.length < properties.length || (!index && indexInfos.length > 0),
-      { ...scope, objects: [...objects, type] },
-      // `Record<string, T>` has no properties with their own code
-      code && ts.isTypeReferenceNode(code) && this.checker.isRecord(type)
-        ? code.typeArguments?.[1]
-        : undefined
+      hasExternal || (!index && indexInfos.length > 0),
+      { ...scope, objects: [...objects, object], instances: [] },
+      {
+        object: code,
+        // `Record<string, T>` has no properties with their own code
+        values:
+          code &&
+          ts.isTypeReferenceNode(code.node) &&
+          this.checker.isRecord(type)
+            ? getPart(code, code.node.typeArguments?.[1])
+            : undefined,
+      }
     )
   }
 
-  /**
-   * @param hasOthers Whether it has more properties than these ones.
-   * @param valueCode The code of the type of every value, in a `Record`.
-   */
+  /** @param hasOthers Whether it has more properties than these ones. */
   private describeMembers(
     members: readonly ObjectMember[],
     index: ts.IndexInfo | undefined,
     hasOthers: boolean,
     scope: TypeScope,
-    valueCode: ts.TypeNode | undefined
+    code: ObjectCode
   ): Schema {
-    const schemas = this.describeMemberTypes(members, scope, valueCode)
+    const schemas = this.describeMemberTypes(members, scope, code)
     const properties: Record<string, Schema> = {}
     const required: string[] = []
     members.forEach(({ symbol, node }, position) => {
@@ -882,7 +1031,7 @@ class TypeSchemas {
     const schema: Schema = { type: 'object', properties }
     if (required.length > 0) schema.required = required
     if (index) {
-      schema.additionalProperties = this.fromIndex(index, scope, valueCode)
+      schema.additionalProperties = this.fromIndex(index, scope, code)
     } else if (hasOthers) {
       schema.additionalProperties = true
     }
@@ -893,12 +1042,12 @@ class TypeSchemas {
   private describeMemberTypes(
     members: readonly ObjectMember[],
     scope: TypeScope,
-    valueCode: ts.TypeNode | undefined
+    { object, values }: ObjectCode
   ): Schema[] {
     // The code of a property does not say what its type parameters mean, so it
     // is only useful if the object has no type arguments
     const written = members.map(({ symbol, node }) =>
-      symbol.checkFlags === 0 ? getPropertyCode(node) : undefined
+      symbol.checkFlags === 0 ? getMemberType(node) : undefined
     )
     prefetchTypes(
       this.checker,
@@ -917,8 +1066,8 @@ class TypeSchemas {
       // The code of a mapped property is the one of another object
       const code =
         symbol.checkFlags & ts.CheckFlags.Mapped
-          ? valueCode
-          : getPropertyCode(node)
+          ? values
+          : this.readMemberCode(node, object)
       return combine(this.fromType(types[nextType++]!, scope, code))
     })
   }
@@ -927,22 +1076,45 @@ class TypeSchemas {
   private fromIndex(
     index: ts.IndexInfo,
     scope: TypeScope,
-    valueCode: ts.TypeNode | undefined
+    { object, values }: ObjectCode
   ): Schema | true {
     const { valueType } = index
     if (valueType.flags & ts.TypeFlags.AnyOrUnknown) return true
 
     const declaration = index.declaration?.resolve()
-    const type =
-      declaration && ts.isIndexSignatureDeclaration(declaration)
-        ? declaration.type
-        : undefined
+    const type = getMemberType(declaration)
     // It is another type if the object has type arguments
     return combine(
       type && this.checker.getTypeAtLocation(type) === valueType
         ? this.fromNode(type, scope)
-        : this.fromType(valueType, scope, valueCode ?? type)
+        : this.fromType(
+            valueType,
+            scope,
+            values ?? this.readMemberCode(declaration, object)
+          )
     )
+  }
+
+  /**
+   * The code of the type of a member, with the type arguments that the code of
+   * the object gives. Nobody knows the ones of a member of another interface,
+   * which this one extends.
+   */
+  private readMemberCode(
+    member: ts.Node | undefined,
+    object: ScopedCode | undefined
+  ): ScopedCode | undefined {
+    const node = getMemberType(member)
+    if (!member || !node) return undefined
+    const { parent } = member
+    if (object?.node === parent) return { ...object, node }
+    return {
+      node,
+      typeArguments:
+        object && ts.isInterfaceDeclaration(parent)
+          ? this.readWrittenArguments(object, parent)
+          : undefined,
+    }
   }
 }
 

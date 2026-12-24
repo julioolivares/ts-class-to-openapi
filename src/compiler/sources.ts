@@ -4,6 +4,7 @@ import type { Program } from 'typescript/sync'
 import { isClassDeclaration } from 'typescript/ast'
 import type { ClassDeclaration, SourceFile } from 'typescript/ast'
 import type { ProjectConfig } from './project.js'
+import { isDeclarationFile } from './syntax.js'
 
 /** A file of the program, with its syntax tree. */
 interface IndexedFile {
@@ -16,8 +17,6 @@ interface IndexedFile {
 interface ClassMatch extends IndexedFile {
   readonly node: ClassDeclaration
 }
-
-const DECLARATION_FILE = /\.d\.(?:[^./\\]+\.)?[cm]?ts$/i
 
 /**
  * What may sit between `class` and the class name, then the name itself.
@@ -138,7 +137,7 @@ class SourceCatalog {
   /** Records what the text of a file says. */
   private addFile(fileName: string, fileIndex: number): void {
     // Declaration files cannot contain calls
-    const mayCall = !DECLARATION_FILE.test(fileName)
+    const mayCall = !isDeclarationFile(fileName)
     const content = this.read(fileName)
 
     if (!content) {

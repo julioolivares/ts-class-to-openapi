@@ -160,6 +160,30 @@ class CachedChecker {
     return !!this.recordSymbol && type.getSymbol() === this.recordSymbol
   }
 
+  getAnyType(): Type {
+    return this.checker.getAnyType()
+  }
+
+  getStringType(): Type {
+    return this.checker.getStringType()
+  }
+
+  getNumberType(): Type {
+    return this.checker.getNumberType()
+  }
+
+  getBooleanType(): Type {
+    return this.checker.getBooleanType()
+  }
+
+  /** Any type if the libraries of the project do not have dates. */
+  getDateType(): Type {
+    const symbol = this.checker.resolveName('Date', SymbolFlags.Interface)
+    return symbol
+      ? this.checker.getDeclaredTypeOfSymbol(symbol)
+      : this.getAnyType()
+  }
+
   /** The variable that `{ name }` takes its value from. It is not remembered. */
   getShorthandValueSymbol(node: Node): Symbol | undefined {
     return this.checker.getShorthandAssignmentValueSymbol(node)

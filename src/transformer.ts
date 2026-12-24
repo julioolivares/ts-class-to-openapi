@@ -18,9 +18,12 @@ interface TransformResult {
  * compiler data, so repeated calls work without a running compiler.
  */
 interface ClassResults {
-  /** The object that every repeated call for a non generic class receives. */
-  shared?: TransformResult
-  /** How to answer again, by class name and `sourceOptions.filePath`. */
+  /**
+   * The object that every repeated call for a non generic class receives, by the
+   * file that declares it and its name.
+   */
+  readonly shared: Map<string, TransformResult>
+  /** How to answer again, by everything else that the call says. */
   readonly answers: Map<string, () => TransformResult>
 }
 
@@ -60,6 +63,23 @@ function checkDirection(direction: Direction | undefined): void {
   }
 }
 
+/** @throws If the type arguments are not classes, whatever their type says. */
+function checkTypeArguments(classes: readonly Function[] | undefined): void {
+  if (classes === undefined) return
+  // Unlike `every`, a copy does not skip the elements that are missing
+  if (
+    !Array.isArray(classes) ||
+    ![...classes].every(cls => typeof cls === 'function')
+  ) {
+    throw new TypeError(
+      'Invalid typeArguments: it has to be an array of classes'
+    )
+  }
+}
+
+const warnNotFound = (className: string): void =>
+  console.warn(`Class ${className} not found in any source file.`)
+
 /**
  * Answers the calls to `transform` for one project, and remembers the answers so
  * that each class is only described once in each direction.
@@ -74,6 +94,14 @@ class SchemaTransformer {
     Map<Direction | undefined, ClassResults>
   >()
 
+  /** Tells apart the classes with the same name in the option `typeArguments`. */
+  private readonly classIds = new WeakMap<Function, number>()
+
+  private nextClassId = 0
+
+  /** Remembered here because a project may be closed and loaded again. */
+  private readonly ambiguousClasses = new Set<string>()
+
   /** @param limits Only tests need values other than the default ones. */
   constructor(
     tsConfigPath: string = DEFAULT_TS_CONFIG_PATH,
@@ -82,7 +110,7 @@ class SchemaTransformer {
   ) {
     this.project = new ProjectHost({
       tsConfigPath: tsConfigPath || 'tsconfig.json',
-      createView: project => new SchemaBuilder(project),
+      createView: project => new SchemaBuilder(project, this.ambiguousClasses),
       autoCleanup: options.autoCleanup ?? true,
       limits,
     })
@@ -104,10 +132,12 @@ class SchemaTransformer {
       packageName: string
       filePath?: string
     },
-    direction?: Direction
+    direction?: Direction,
+    typeArguments?: readonly Function[]
   ): TransformResult {
     const filePath = sourceOptions?.filePath || ''
-    const source = `${cls.name}\n${filePath}`
+    const ids = typeArguments?.map(argument => this.getClassId(argument))
+    const source = JSON.stringify([cls.name, filePath, ids])
 
     const answer = this.classResults
       .get(cls)
@@ -117,12 +147,19 @@ class SchemaTransformer {
 
     const result = this.project.catalog.mayDeclare(cls.name, filePath)
       ? this.project.use(builder =>
-          this.describe(builder, cls, filePath, source, direction)
+          this.describe(
+            builder,
+            cls,
+            filePath,
+            source,
+            direction,
+            typeArguments
+          )
         )
       : undefined
     if (result) return result
 
-    console.warn(`Class ${cls.name} not found in any source file.`)
+    warnNotFound(cls.name)
     return createUnknownResult(cls.name)
   }
 
@@ -135,14 +172,19 @@ class SchemaTransformer {
     cls: Function,
     filePath: string,
     source: string,
-    direction: Direction | undefined
+    direction: Direction | undefined,
+    classes: readonly Function[] | undefined
   ): TransformResult | undefined {
     const { name } = cls
     const classNode = builder.findClass(cls, filePath)
     if (!classNode) return undefined
 
+    const { typeArguments, notFound } = classes
+      ? builder.readTypeArguments(classNode, classes)
+      : { typeArguments: builder.findTypeArguments(classNode), notFound: [] }
     const byDirection = this.classResults.get(cls) ?? new Map()
     const results: ClassResults = byDirection.get(direction) ?? {
+      shared: new Map(),
       answers: new Map(),
     }
     const remember = (answer: () => TransformResult): void => {
@@ -150,25 +192,40 @@ class SchemaTransformer {
       byDirection.set(direction, results)
       this.classResults.set(cls, byDirection)
     }
-    const typeArguments = builder.findTypeArguments(name, classNode)
 
     // Generic classes have always returned a new object on every call
     if (typeArguments.size > 0) {
       const schema = builder.buildSchema(classNode, typeArguments, direction)
       const pristine = copySchema(schema)
-      remember(() => ({ name, schema: copySchema(pristine) }))
+      notFound.forEach(warnNotFound)
+      remember(() => {
+        notFound.forEach(warnNotFound)
+        return { name, schema: copySchema(pristine) }
+      })
       return { name, schema }
     }
 
-    // The rest return the same object from the second call on, whatever the
-    // file, and the first call returns another one with the same schema
-    const isFirstCall = !results.shared
-    const shared = (results.shared ??= {
+    // The rest return the same object from the second call on, as long as it is
+    // the same declaration, and the first call returns another one with the same
+    // schema
+    const declaration = `${classNode.getSourceFile().fileName}#${name}`
+    const known = results.shared.get(declaration)
+    const shared = known ?? {
       name,
       schema: builder.buildSchema(classNode, typeArguments, direction),
-    })
+    }
+    results.shared.set(declaration, shared)
     remember(() => shared)
-    return isFirstCall ? { ...shared } : shared
+    return known ?? { ...shared }
+  }
+
+  private getClassId(cls: Function): number {
+    let id = this.classIds.get(cls)
+    if (id === undefined) {
+      id = this.nextClassId++
+      this.classIds.set(cls, id)
+    }
+    return id
   }
 }
 
@@ -181,13 +238,14 @@ function transform<T>(
   name: string
   schema: SchemaType
 } {
-  const direction = options?.direction
+  const { direction, sourceOptions, typeArguments } = options ?? {}
   checkDirection(direction)
+  checkTypeArguments(typeArguments)
 
   // Use the singleton instance instead of creating a temporary one
   const transformer = SchemaTransformer.getInstance(undefined, options)
 
-  return transformer.transform(cls, options?.sourceOptions, direction)
+  return transformer.transform(cls, sourceOptions, direction, typeArguments)
 }
 
 export { SchemaTransformer, transform }

@@ -211,9 +211,11 @@ class ConstantReader {
       }
       if (key.text !== name) continue
       if (ts.isPropertyAssignment(property)) return property.initializer
-      return ts.isShorthandPropertyAssignment(property)
-        ? this.followSymbol(this.checker.getShorthandValueSymbol(property))
-        : undefined
+      if (!ts.isShorthandPropertyAssignment(property)) return undefined
+      // `{ since }` is the same as `{ since: since }`, also if it is not known
+      return (
+        this.followSymbol(this.checker.getShorthandValueSymbol(property)) ?? key
+      )
     }
     return null
   }

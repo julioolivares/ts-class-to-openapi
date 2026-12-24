@@ -190,6 +190,50 @@ function combine(alternatives: readonly Schema[]): Schema {
   return isNullable ? addNull(schema) : schema
 }
 
+const PRIMITIVE_TYPES: ReadonlySet<string> = new Set([
+  jsPrimitives.String.value,
+  jsPrimitives.Number.value,
+  jsPrimitives.BigInt.value,
+  jsPrimitives.Boolean.value,
+])
+
+const isPrimitive = (schema: Schema): boolean =>
+  !schema.$ref && typesOf(schema).every(type => PRIMITIVE_TYPES.has(type))
+
+/**
+ * Leaves only the first type of the unions that have an object or an array, at
+ * any level. A contract has to say which one it is, so `User | Order` is `User`
+ * on purpose. `null` and the unions of primitives, like `string | number`, stay.
+ *
+ * It goes after the decorators, because they may say which one it is.
+ */
+function resolveUnions(schema: Schema): void {
+  const alternatives: Schema[] = (schema.anyOf ?? []).filter(
+    (item: Schema) => !isNull(item)
+  )
+  if (alternatives.length > 1 && !alternatives.every(isPrimitive)) {
+    const [first] = alternatives
+    const resolved = allowsNull(schema) ? addNull(first!) : first
+    const { anyOf: _, ...rest } = schema
+    // The description goes after the type, like in any other property
+    for (const key in schema) delete schema[key]
+    Object.assign(schema, resolved, rest)
+  }
+  getParts(schema).forEach(resolveUnions)
+}
+
+/** The schemas that are directly inside another one. */
+const getParts = (schema: Schema): Schema[] =>
+  [
+    schema.anyOf,
+    schema.items,
+    schema.prefixItems,
+    schema.additionalProperties,
+    Object.values(schema.properties ?? {}),
+  ]
+    .flat()
+    .filter(part => part && typeof part === 'object')
+
 /**
  * The schema of an array. Its items have never had the format of the numbers,
  * the dates and the big integers.
@@ -389,6 +433,7 @@ export {
   getSchemasOfEach,
   joinEqual,
   narrow,
+  resolveUnions,
   setEnum,
   setType,
   setValues,

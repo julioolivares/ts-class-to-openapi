@@ -461,3 +461,36 @@ describe('Options that cannot be read', () => {
     )
   })
 })
+
+describe('Conditions that cannot be read', () => {
+  test('should do the same in their short form', () => {
+    const [required, warnings] = runInProject(
+      {
+        'tsconfig.json':
+          '{ "compilerOptions": { "strict": true, "experimentalDecorators": true } }',
+        'sample.ts': `
+          const Expose = (options?: any): any => () => {}
+          declare const since: number
+          declare const until: number
+          declare const groups: string[]
+          declare function load(): object
+          export class Sample {
+            @Expose({ since }) a: string
+            @Expose({ until }) b: string
+            @Expose({ groups }) c: string
+            @Expose({ since: since }) d: string
+            @Expose({ ...load() }) e: string
+            f: string
+          }`,
+      },
+      `const warnings = []
+       console.warn = text => warnings.push(text)
+       print(transform(class Sample {}).schema.required)
+       print(warnings)`
+    )
+    // A spread may hide any option, so it still says it
+    assert.deepStrictEqual(required, ['e', 'f'])
+    assert.strictEqual(warnings.length, 1)
+    assert.match(warnings[0], / Sample\.e: @Expose\(\)/)
+  })
+})

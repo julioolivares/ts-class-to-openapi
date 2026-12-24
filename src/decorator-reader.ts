@@ -26,8 +26,7 @@ const HARMLESS_FLAGS = /^[dgu]*$/
 
 /**
  * Reads the arguments of the decorators of class-validator. The values that
- * cannot be known from the source are omitted with a warning, except for the
- * object of an `@IsEnum()`, which is omitted without one.
+ * cannot be known from the source are omitted with a warning.
  */
 class DecoratorReader {
   constructor(
@@ -75,20 +74,23 @@ class DecoratorReader {
     return numbers
   }
 
-  /**
-   * The values that an `@IsIn()` or an `@IsEnum()` allows. The list is empty if
-   * nothing is known about the object of an `@IsEnum()`.
-   */
+  /** The values that an `@IsIn()` or an `@IsEnum()` allows. */
   readAllowedValues(
     property: PropertyInfo,
     decorator: DecoratorInfo
   ): LiteralValue[] | undefined {
     const [argument] = decorator.arguments
     if (!argument) return undefined
-    return decorator.name === validatorDecorators.IsIn.name ||
+    if (
+      decorator.name === validatorDecorators.IsIn.name ||
       ts.isArrayLiteralExpression(argument)
-      ? this.readList(property, decorator, 'enum')
-      : this.enums.getValuesOfExpression(argument)
+    ) {
+      return this.readList(property, decorator, 'enum')
+    }
+    const values = this.enums.getValuesOfExpression(argument)
+    if (values.length > 0) return values
+    this.warnings.warnUnreadableValue(property, decorator, ['enum'])
+    return undefined
   }
 
   /** The values that an `@IsNotIn()` forbids. */

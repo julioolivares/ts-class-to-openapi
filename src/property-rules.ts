@@ -159,7 +159,7 @@ const findNearest = (
   )
 
 const createProperty = (
-  classNode: ts.ClassDeclaration,
+  classNode: ts.ClassLikeDeclaration,
   info: PropertyInfo,
   byName: ReadonlyMap<string, readonly PropertyInfo[]>,
   exposure: Pick<SchemaProperty, 'key' | 'canBeRequired'> = {
@@ -180,10 +180,10 @@ interface MembersByClass {
 }
 
 function groupByClass(
-  classNode: ts.ClassDeclaration,
+  classNode: ts.ClassLikeDeclaration,
   declared: readonly PropertyInfo[]
 ): MembersByClass {
-  const byOwner = new Map<ts.ClassDeclaration, PropertyInfo[]>()
+  const byOwner = new Map<ts.ClassLikeDeclaration, PropertyInfo[]>()
   for (const info of declared) {
     const members = byOwner.get(info.owner)
     if (members) members.push(info)

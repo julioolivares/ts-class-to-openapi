@@ -132,8 +132,7 @@ class ExposureReader {
       exposure = {
         ...exposure,
         name,
-        // Only whether they have a value matters, and whether a list is empty.
-        // `find` ignores the ones that it cannot follow, as in `{ groups }`.
+        // Only whether they have a value matters, and whether a list is empty
         hasGroups: !!groups && this.constants.readList(groups)?.length !== 0,
         hasVersions: versions.some(node => node),
       }

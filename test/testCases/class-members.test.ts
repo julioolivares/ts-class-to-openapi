@@ -208,4 +208,39 @@ describe('Classes with the same name', () => {
     assert.deepStrictEqual(first, ['id', 'name'])
     assert.deepStrictEqual(second, ['id', 'extra'])
   })
+  test('should respect filePath in any order of the calls', () => {
+    const files = {
+      'tsconfig.json': '{}',
+      'a/same.ts': 'export class Same { a: string }',
+      'b/same.ts': 'export class Same { b: string }',
+    }
+    const paths = ['', 'b/same', 'a/same', 'same', 'b/']
+    const script = `
+      class Same {}
+      const call = filePath => transform(Same, filePath
+        ? { sourceOptions: { isExternal: false, filePath } } : undefined)
+      const keysOf = filePath => Object.keys(call(filePath).schema.properties)`
+
+    const [first, second, shared] = runInProject(
+      files,
+      `${script}
+       const paths = ${JSON.stringify(paths)}
+       print(paths.map(keysOf))
+       print(paths.toReversed().map(keysOf))
+       print([
+         call('') === call(''),
+         call('') === call('a/same'),
+         call('b/same') === call('b/'),
+         call('') === call('b/same'),
+       ])`
+    )
+    const alone = paths.map(
+      path => runInProject(files, `${script}\nprint(keysOf('${path}'))`)[0]
+    )
+
+    assert.deepStrictEqual(alone, [['a'], ['b'], ['a'], ['a'], ['b']])
+    assert.deepStrictEqual(first, alone)
+    assert.deepStrictEqual(second, alone.toReversed())
+    assert.deepStrictEqual(shared, [true, true, true, false])
+  })
 })

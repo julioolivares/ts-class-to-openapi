@@ -6,7 +6,8 @@ import { jsPrimitives } from './primitives.js'
 interface TypeSource {
   readonly node: ts.Node
   readonly type?: ts.TypeNode | undefined
-  readonly isOptional?: boolean
+  /** Its type, if what declares it does not say it. */
+  readonly checkedType?: ts.Type | undefined
 }
 
 /** Types whose name and meaning are fixed, so the checker is not needed. */
@@ -79,6 +80,17 @@ const isNullish = (node: ts.TypeNode): boolean =>
 const isAnyOrUnknown = ({ kind }: ts.TypeNode): boolean =>
   kind === ts.SyntaxKind.AnyKeyword || kind === ts.SyntaxKind.UnknownKeyword
 
+/** The names of other types that a type mentions, however deep they are. */
+function findMentionedNames(node: ts.Node): string[] {
+  const names: string[] = []
+  const visit = (child: ts.Node): void => {
+    if (ts.isTypeReferenceNode(child)) names.push(getReferenceName(child))
+    child.forEachChild(visit)
+  }
+  visit(node)
+  return names
+}
+
 /** The value of a literal type, if the code is enough to know it. */
 function getLiteralValue({
   literal,
@@ -90,6 +102,7 @@ function getLiteralValue({
 }
 
 export {
+  findMentionedNames,
   getArrayElement,
   getLiteralValue,
   getReferenceName,

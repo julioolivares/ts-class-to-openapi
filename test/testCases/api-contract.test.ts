@@ -146,7 +146,7 @@ describe('Comparison with the reference', () => {
 
 /**
  * The types are checked by `tsc --noEmit`, not when the tests run. These are the
- * declarations of the published 1.6.0, and the only option added since then.
+ * declarations of the published 1.6.0, and the only options added since then.
  */
 type Equal<A, B> =
   (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2
@@ -178,6 +178,8 @@ type PublishedTransform = TransformWith<PublishedOptions>
 interface CurrentOptions extends PublishedOptions {
   /** Added in 2.1.0. */
   direction?: 'input' | 'output'
+  /** Added in 2.1.0. */
+  typeArguments?: readonly (abstract new (...args: any[]) => unknown)[]
 }
 
 const typesAreTheSame: [

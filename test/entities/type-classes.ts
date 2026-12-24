@@ -297,3 +297,15 @@ export class NestedGenerics {
   envelopes: { list: ShapeEnvelope<ShapeUser[]>[] }
   nested: ShapeEnvelope<ShapeEnvelope<string>> | null
 }
+
+export class BinaryTypes {
+  buffer: Buffer
+  bytes: Uint8Array
+  ofArrayBuffer: Buffer<ArrayBuffer>
+  buffers: Buffer[]
+  bytesArray: Array<Uint8Array>
+  nullable: Buffer | null
+  nullableList: Uint8Array<ArrayBuffer>[] | null
+  optional?: Buffer
+  file: File
+}

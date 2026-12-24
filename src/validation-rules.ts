@@ -55,7 +55,7 @@ class ValidationRules {
         setType(schema, validatorDecorators.IsArray.type)
         break
       case validatorDecorators.ArrayNotEmpty.name:
-        setLimits(property, schema, { minItems: 1 })
+        setLimits(schema, { minItems: 1 })
         break
       case validatorDecorators.IsEmail.name:
         this.applyEmail(decorator, schema)
@@ -82,10 +82,9 @@ class ValidationRules {
   ): void {
     const required = TYPES_BY_DECORATOR.get(decorator.name)
     if (!required) return
-    // Another parent already asks for something stricter
+    // Another decorator already asks for something stricter
     const { IsInt, IsNumber } = validatorDecorators
     if (
-      property.hasSeveralParents &&
       decorator.name === IsNumber.name &&
       property.decorators.some(({ name }) => name === IsInt.name)
     ) {
@@ -113,8 +112,8 @@ class ValidationRules {
     if (!values?.length) return
     // The values of an enum type were already there. The position of a key is
     // part of what the clients receive.
-    const { type } = property.declaration
-    if (!type || !this.enums.isEnum(type)) delete schema.enum
+    const { typeNode } = property
+    if (!typeNode || !this.enums.isEnum(typeNode)) delete schema.enum
     for (const target of this.getValueSchemas(decorator, schema)) {
       setEnum(target, values)
     }
@@ -140,10 +139,8 @@ class ValidationRules {
     const values = this.reader.readForbiddenValues(property, decorator)
     if (!values?.length) return
     for (const target of this.getValueSchemas(decorator, schema)) {
-      const others = property.hasSeveralParents && target.not?.enum
-      target.not = {
-        enum: others ? [...new Set([...others, ...values])] : [...values],
-      }
+      const others: LiteralValue[] = target.not?.enum ?? []
+      target.not = { enum: [...new Set([...others, ...values])] }
     }
   }
 
@@ -167,7 +164,7 @@ class ValidationRules {
         // Every pattern has to match
         target.allOf = [...(target.allOf ?? []), { ...limits }]
       } else {
-        setLimits(property, target, limits)
+        setLimits(target, limits)
       }
     }
   }
@@ -196,15 +193,15 @@ class ValidationRules {
   }
 
   /**
-   * The values that `@IsIn()` or `@IsEnum()` allows. If the property has the
-   * rules of several parents, only the ones that all of them allow.
+   * The values that `@IsIn()` or `@IsEnum()` allows, without the ones that
+   * another of these decorators does not allow.
    */
   private getCommonValues(
     property: SchemaProperty,
     decorator: DecoratorInfo
   ): LiteralValue[] | undefined {
     const values = this.reader.readAllowedValues(property, decorator)
-    if (!values || !property.hasSeveralParents) return values
+    if (!values) return undefined
 
     const lists = property.decorators
       .filter(other => other !== decorator && hasAllowedValues(other))
@@ -223,34 +220,24 @@ const hasAllowedValues = ({ name }: DecoratorInfo): boolean =>
   name === validatorDecorators.IsIn.name ||
   name === validatorDecorators.IsEnum.name
 
-/** Sets the limits of a rule. The ones of several parents apply together. */
-function setLimits(
-  { hasSeveralParents }: SchemaProperty,
-  target: Schema,
-  limits: Schema
-): void {
-  Object.assign(
-    target,
-    hasSeveralParents ? getStrictest(target, limits) : limits
-  )
+/**
+ * Sets the limits of a rule, except for the ones of the target that are stricter:
+ * class-validator checks every rule, whatever their order is.
+ */
+function setLimits(target: Schema, limits: Schema): void {
+  for (const [keyword, value] of Object.entries(limits)) {
+    const other = target[keyword]
+    const isMaximum = keyword.startsWith('max')
+    target[keyword] =
+      typeof value === 'number' && typeof other === 'number'
+        ? Math[isMaximum ? 'min' : 'max'](value, other)
+        : value
+  }
 }
 
-/** The limits of a rule, or the ones of the target that are stricter. */
-const getStrictest = (target: Schema, limits: Schema): Schema =>
-  Object.fromEntries(
-    Object.entries(limits).map(([keyword, value]) => {
-      const other = target[keyword]
-      if (typeof value !== 'number' || typeof other !== 'number') {
-        return [keyword, value]
-      }
-      const isMaximum = keyword.startsWith('max')
-      return [keyword, Math[isMaximum ? 'min' : 'max'](value, other)]
-    })
-  )
-
 /**
- * Whether a property is always there. The last decorator that says something
- * about it replaces the `?` of the code.
+ * Whether a property is always there. The decorators replace the `?` of the
+ * code. Without a value, `@IsOptional()` skips every rule in any order.
  */
 function isRequired({
   canBeRequired,
@@ -258,10 +245,13 @@ function isRequired({
   decorators,
 }: SchemaProperty): boolean {
   const { ArrayNotEmpty, IsNotEmpty, IsOptional } = validatorDecorators
-  const last = decorators.findLast(({ name }) =>
-    [ArrayNotEmpty.name, IsNotEmpty.name, IsOptional.name].includes(name)
+  const has = (rule: { readonly name: string }): boolean =>
+    decorators.some(({ name }) => name === rule.name)
+  return (
+    canBeRequired &&
+    !has(IsOptional) &&
+    (!isOptional || has(ArrayNotEmpty) || has(IsNotEmpty))
   )
-  return canBeRequired && (last ? last.name !== IsOptional.name : !isOptional)
 }
 
 export { isRequired, ValidationRules }

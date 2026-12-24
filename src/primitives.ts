@@ -47,4 +47,11 @@ const isPrimitiveName = (name: string): boolean =>
 const isUploadFileOrDtoName = (name: string): boolean =>
   UPLOAD_FILE_NAMES.has(name.toLowerCase())
 
-export { isPrimitiveName, isUploadFileOrDtoName, jsPrimitives }
+/**
+ * Whether a type is one of the binary data of the platform. They may have a type
+ * argument that says nothing about the data: `Uint8Array<ArrayBuffer>`.
+ */
+const isBinaryName = (name: string): boolean =>
+  name === jsPrimitives.Buffer.type || name === jsPrimitives.Uint8Array.type
+
+export { isBinaryName, isPrimitiveName, isUploadFileOrDtoName, jsPrimitives }

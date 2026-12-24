@@ -4,6 +4,7 @@ import { runInProject } from '../helpers.js'
 import { schemaOf } from '../schema-of.js'
 import {
   ArrayTypes,
+  BinaryTypes,
   EnumMembers,
   GenericProperties,
   InferredGenerics,
@@ -198,21 +199,174 @@ describe('Types with null', () => {
         ['value', 'maybe', 'alias', 'list', 'byName', 'pair']
       ),
       notNull: item,
-      // Its properties have always been any object without strictNullChecks
-      envelope: {
-        ...objectWith({ data: GENERIC }, ['data']),
-        type: ['object', 'null'],
-      },
-    })
-    // The rest does not depend on it
-    assert.deepStrictEqual(strict, {
-      ...loose,
       envelope: {
         ...objectWith({ data: item }, ['data']),
         type: ['object', 'null'],
       },
     })
+    assert.deepStrictEqual(strict, loose)
   })
+
+  test('should keep the null of a type argument without strictNullChecks', () => {
+    const code = `
+      class Item { id: number }
+      class Wrap<T> { data: T }
+      class WithDefault<T = Item | null> { data: T }
+      class NextDefault<A, B = A | null> { data: B }
+      type Maybe<T> = T | null
+      type WrapOfMaybe<T> = Wrap<T | null>
+      interface Box<T> { data: T }
+      type Inline<T> = { data: T }
+      interface Outer<A> {
+        only: Wrap<A>
+        maybe: Wrap<A | null>
+        list: Wrap<A>[]
+        byName: { [key: string]: A }
+      }
+      class Generic<T> { outer: Outer<T>; box: Box<T | null> }
+      export class Arguments {
+        wrap: Wrap<string | null>
+        byDefault: WithDefault
+        nextDefault: NextDefault<string>
+        alias: WrapOfMaybe<string>
+        maybe: Maybe<WrapOfMaybe<string>>
+        box: Box<string | null>
+        inline: Inline<string | null>
+        outer: Outer<string>
+        nullableOuter: Outer<string | null>
+        generic: Generic<Item>
+      }`
+    const [loose, strict] = [false, true].map(
+      strict =>
+        runInProject(
+          {
+            'tsconfig.json': JSON.stringify({ compilerOptions: { strict } }),
+            'arguments.ts': code,
+          },
+          'print(transform(class Arguments {}).schema.properties)'
+        )[0]
+    )
+    const item = objectWith({ id: NUMBER }, ['id'])
+    const nullableItem = { ...item, type: ['object', 'null'] }
+    const boxOf = (data: object): object => objectWith({ data }, ['data'])
+    const outerOf = (only: object, maybe: object): object =>
+      objectWith(
+        {
+          only: boxOf(only),
+          maybe: boxOf(maybe),
+          list: arrayOf(boxOf(only)),
+          byName: recordOf(only),
+        },
+        ['only', 'maybe', 'list', 'byName']
+      )
+
+    assert.deepStrictEqual(loose, {
+      wrap: boxOf(nullable),
+      byDefault: boxOf(nullableItem),
+      nextDefault: boxOf(nullable),
+      alias: boxOf(nullable),
+      maybe: { ...boxOf(nullable), type: ['object', 'null'] },
+      box: boxOf(nullable),
+      inline: boxOf(nullable),
+      outer: outerOf(STRING, nullable),
+      nullableOuter: outerOf(nullable, nullable),
+      generic: objectWith(
+        { outer: outerOf(item, nullableItem), box: boxOf(nullableItem) },
+        ['outer', 'box']
+      ),
+    })
+    assert.deepStrictEqual(strict, loose)
+  })
+})
+
+describe('Unions with an object', () => {
+  const MODELS = `
+    class User { id: number }
+    class Order { total: number }
+    type Maybe<T> = T | null
+    type Or<A, B> = A | B
+    class Holder<T> { value: T | Order }
+    interface Shape<T> {
+      value: Order | T
+      list: (T | Order)[]
+      page: Holder<T | string>
+      flag: boolean | string | T
+    }
+    class Loop { next: Loop | User | null; other: User | Loop | null }
+    const IsArray = (): any => () => {}
+    const IsString = (): any => () => {}
+    export class Uses {
+      user: User | Order
+      order: Order | User
+      nullable: null | Order | User
+      text: string | User
+      literals: 'a' | 'b' | User
+      primitives: number | string | null
+      list: (Order | User)[]
+      record: Record<string, Order | User>
+      inline: { value: Order | User }
+      @IsArray() isList: string | string[]
+      @IsString() isText: User | string
+      alias: Or<User, string>
+      otherAlias: Or<Order, User>
+      maybe: Maybe<Order | User>
+      holder: Holder<User>
+      shape: Shape<User>
+      loop: Loop
+    }`
+
+  for (const strict of [true, false]) {
+    test(`should only have the first type, strict: ${strict}`, () => {
+      const [properties] = runInProject(
+        {
+          'tsconfig.json': JSON.stringify({ compilerOptions: { strict } }),
+          'models.ts': MODELS,
+        },
+        'print(transform(class Uses {}).schema.properties)'
+      )
+      const user = objectWith({ id: NUMBER }, ['id'])
+      const order = objectWith({ total: NUMBER }, ['total'])
+      const valueOf = (value: object): object =>
+        objectWith({ value }, ['value'])
+      const shape = {
+        value: order,
+        list: arrayOf(user),
+        page: valueOf(user),
+        flag: { type: 'boolean' },
+      }
+      const reference = { $ref: '#/components/schemas/Loop' }
+      const nullable = (schema: object): object => ({
+        ...schema,
+        type: ['object', 'null'],
+      })
+
+      assert.deepStrictEqual(properties, {
+        user,
+        order,
+        nullable: nullable(order),
+        text: STRING,
+        literals: { type: 'string', enum: ['a', 'b'] },
+        primitives: { type: ['number', 'string', 'null'], format: 'integer' },
+        list: arrayOf(order),
+        record: recordOf(order),
+        inline: valueOf(order),
+        isList: arrayOf(STRING),
+        isText: STRING,
+        alias: user,
+        otherAlias: order,
+        maybe: nullable(order),
+        holder: valueOf(user),
+        shape: objectWith(shape, Object.keys(shape)),
+        loop: objectWith(
+          {
+            next: { anyOf: [reference, { type: 'null' }] },
+            other: nullable(user),
+          },
+          ['next', 'other']
+        ),
+      })
+    })
+  }
 })
 
 describe('Literals and unions', () => {
@@ -226,8 +380,8 @@ describe('Literals and unions', () => {
       textOrNumber: { type: ['string', 'number'], format: 'integer' },
       numberOrAuto: { anyOf: [NUMBER, { type: 'string', enum: ['auto'] }] },
       anyText: STRING,
-      textOrUser: { anyOf: [STRING, USER] },
-      textOrList: { anyOf: [STRING, arrayOf(STRING)] },
+      textOrUser: STRING,
+      textOrList: STRING,
       nullableUnion: { type: ['string', 'number', 'null'], format: 'integer' },
       sizes: arrayOf(SIZE),
       nullableSizes: {
@@ -238,6 +392,25 @@ describe('Literals and unions', () => {
         },
       },
       mixedList: arrayOf({ type: ['string', 'number'] }),
+    })
+  })
+})
+
+describe('Binary types', () => {
+  test('should have their format at every place', () => {
+    const binary = { type: 'string', format: 'binary' }
+    const nullable = { type: ['string', 'null'], format: 'binary' }
+
+    assert.deepStrictEqual(schemaOf(BinaryTypes).properties, {
+      buffer: binary,
+      bytes: binary,
+      ofArrayBuffer: binary,
+      buffers: arrayOf(binary),
+      bytesArray: arrayOf(binary),
+      nullable,
+      nullableList: { type: ['array', 'null'], items: binary },
+      optional: binary,
+      file: binary,
     })
   })
 })
@@ -305,7 +478,7 @@ describe('Objects that are not classes', () => {
         },
         ['name', 'parent', 'children', 'byName']
       ),
-      json: { anyOf: [STRING, NUMBER, arrayOf(GENERIC), recordOf(GENERIC)] },
+      json: STRING,
     })
   })
 
@@ -418,13 +591,12 @@ describe('Generic types', () => {
     const texts = arrayOf(STRING)
 
     assert.deepStrictEqual(schemaOf(SlotsOfUsers).properties, {
-      // These two have always been wrong, and clients may depend on them
-      only: USER,
-      onlyList: arrayOf(GENERIC),
+      only: users,
+      onlyList: arrayOf(users),
       optional: users,
       nullable: nullable(users),
       orNothing: users,
-      orNumber: { anyOf: [users, NUMBER] },
+      orNumber: users,
       byName: recordOf(users),
       pair: pairOf(users, NUMBER),
       matrix: arrayOf(arrayOf(users)),
@@ -432,15 +604,28 @@ describe('Generic types', () => {
       envelope: nullable(envelopeOf(users)),
     })
 
-    const { nullable: list, byName, pair } = schemaOf(SlotsOfTexts).properties
-    assert.deepStrictEqual(list, nullable(texts))
-    assert.deepStrictEqual(byName, recordOf(texts))
-    assert.deepStrictEqual(pair, pairOf(texts, NUMBER))
+    assert.deepStrictEqual(schemaOf(SlotsOfTexts).properties, {
+      only: texts,
+      onlyList: arrayOf(texts),
+      optional: texts,
+      nullable: nullable(texts),
+      orNothing: texts,
+      orNumber: texts,
+      byName: recordOf(texts),
+      pair: pairOf(texts, NUMBER),
+      matrix: arrayOf(arrayOf(texts)),
+      inline: objectWith({ value: texts }, ['value']),
+      envelope: nullable(envelopeOf(texts)),
+    })
   })
 
   test('should keep a union that is the type argument', () => {
     const text = nullable(STRING)
-    const { byName, orNothing, pair } = schemaOf(SlotsOfUnion).properties
+    const { only, onlyList, optional, byName, orNothing, pair } =
+      schemaOf(SlotsOfUnion).properties
+    assert.deepStrictEqual(only, text)
+    assert.deepStrictEqual(onlyList, arrayOf(text))
+    assert.deepStrictEqual(optional, text)
     assert.deepStrictEqual(byName, recordOf(text))
     assert.deepStrictEqual(orNothing, text)
     assert.deepStrictEqual(pair, pairOf(text, NUMBER))
@@ -454,16 +639,16 @@ describe('Generic types', () => {
     })
   })
 
-  test('should not change when they are the whole property', () => {
+  test('should be their argument only if they are not of the project', () => {
     assert.deepStrictEqual(schemaOf(GenericProperties).properties, {
       omitted: USER,
       partials: arrayOf(USER),
       partialArray: { type: 'object' },
       users: USER,
-      envelope: USER,
-      envelopes: arrayOf(USER),
-      envelopeArray: arrayOf(envelopeOf(GENERIC)),
-      ofText: envelopeOf(GENERIC),
+      envelope: envelopeOf(USER),
+      envelopes: arrayOf(envelopeOf(USER)),
+      envelopeArray: arrayOf(envelopeOf(USER)),
+      ofText: envelopeOf(STRING),
       aliases: arrayOf(USER),
     })
   })
@@ -475,7 +660,7 @@ describe('Generic types', () => {
       partials: nullable(arrayOf(GENERIC)),
       readonlyPartials: arrayOf(GENERIC),
       matrix: arrayOf(arrayOf(GENERIC)),
-      picked: { anyOf: [GENERIC, STRING] },
+      picked: GENERIC,
       byName: recordOf(GENERIC),
       pair: pairOf(GENERIC, GENERIC),
       inline: objectWith({ part: GENERIC, soon: GENERIC }, ['part', 'soon']),
@@ -486,7 +671,7 @@ describe('Generic types', () => {
       envelopes: objectWith({ list: arrayOf(envelopeOf(arrayOf(USER))) }, [
         'list',
       ]),
-      nested: nullable(envelopeOf(GENERIC)),
+      nested: nullable(envelopeOf(envelopeOf(STRING))),
     })
   })
 })

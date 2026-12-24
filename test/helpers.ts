@@ -36,11 +36,13 @@ export function withProject<T>(
  * Creates a project in a temporary folder and runs a script in it, in another
  * process, because the library reads the tsconfig of the working directory.
  * @param script Code of an ES module. It can use `transform`, and `print`.
+ * @param timeout Milliseconds. Only needed if a mistake would never end.
  * @returns The values given to `print`.
  */
 export function runInProject(
   files: Record<string, string | Buffer>,
-  script: string
+  script: string,
+  timeout?: number
 ): any[] {
   return withProject(files, root => {
     const output = execFileSync(
@@ -54,7 +56,7 @@ export function runInProject(
          const print = value => console.log('>' + JSON.stringify(value))
          ${script}`,
       ],
-      { cwd: root, encoding: 'utf8' }
+      { cwd: root, encoding: 'utf8', timeout }
     )
     return output
       .split('\n')

@@ -15,12 +15,12 @@ const isCondition = ({ name }: DecoratorInfo): boolean =>
  * @param infos The declarations of the property, the nearest one first.
  */
 function mergeValidators(
-  classNode: ts.ClassDeclaration,
+  classNode: ts.ClassLikeDeclaration,
   infos: readonly PropertyInfo[]
-): Pick<SchemaProperty, 'decorators' | 'hasSeveralParents'> {
+): Pick<SchemaProperty, 'decorators'> {
   const [nearest] = infos
   if (infos.length === 1) {
-    return { decorators: nearest!.decorators, hasSeveralParents: false }
+    return { decorators: nearest!.decorators }
   }
 
   const levels = infos.filter(
@@ -41,8 +41,7 @@ function mergeValidators(
   const used = new Set([...rules, ...conditions])
   const [level] = used
   return {
-    // Together, their order matters. A condition of another class does not
-    // depend on the order: without a value, no rule is checked.
+    // The ones of a single class stay as they are, in their order
     decorators:
       used.size === 1
         ? level!.decorators
@@ -52,7 +51,6 @@ function mergeValidators(
               decorators.filter(isCondition)
             ),
           ],
-    hasSeveralParents: rules.length > 1,
   }
 }
 

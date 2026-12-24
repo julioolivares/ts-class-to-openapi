@@ -4,12 +4,14 @@ import {
   getJSDocCommentsAndTags,
   getTextOfJSDocComment as getText,
   isClassDeclaration,
+  isClassLikeDeclaration,
   isJSDoc,
   isTypeAliasDeclaration,
   SyntaxKind,
 } from 'typescript/ast'
 import type {
   ClassDeclaration,
+  ClassLikeDeclaration,
   Declaration,
   JSDoc,
   Node,
@@ -46,6 +48,8 @@ export {
   isGetAccessorDeclaration,
   isIdentifier,
   isIndexSignatureDeclaration,
+  isInterfaceDeclaration,
+  isIntersectionTypeNode,
   isLiteralTypeNode,
   isNamedTupleMember,
   isNonNullExpression,
@@ -83,9 +87,12 @@ export type {
   CallExpression,
   ClassDeclaration,
   ClassElement,
+  ClassLikeDeclaration,
   EnumMember,
+  ExpressionWithTypeArguments,
   GetAccessorDeclaration,
   Identifier,
+  InterfaceDeclaration,
   LiteralTypeNode,
   Node,
   NodeArray,
@@ -95,6 +102,7 @@ export type {
   SourceFile,
   StringLiteral,
   TupleTypeNode,
+  TypeAliasDeclaration,
   TypeNode,
   TypeReferenceNode,
   UnionTypeNode,
@@ -152,6 +160,21 @@ function findClassDeclaration(
     : undefined
 }
 
+/** The same for the classes that are an expression too, as in a mixin. */
+function findClassLikeDeclaration(
+  symbol: Symbol | undefined
+): ClassLikeDeclaration | undefined {
+  const declaration = symbol?.declarations
+    .find(
+      handle =>
+        isClassHandle(handle) || handle.kind === SyntaxKind.ClassExpression
+    )
+    ?.resolve()
+  return declaration && isClassLikeDeclaration(declaration)
+    ? declaration
+    : undefined
+}
+
 /** The declaration of a type alias, if the symbol is one. */
 function findTypeAlias(symbol: Symbol): TypeAliasDeclaration | undefined {
   const declaration = symbol.declarations
@@ -166,12 +189,35 @@ function findTypeAlias(symbol: Symbol): TypeAliasDeclaration | undefined {
 const DEFAULT_LIBRARY =
   /\/typescript(?:-[^/]+)?\/lib\/lib\.(?:[^/]+\.)?d\.[cm]?ts$/
 
+const DECLARATION_FILE = /\.d\.(?:[^./\\]+\.)?[cm]?ts$/i
+
+const isDeclarationFile = (path: string): boolean => DECLARATION_FILE.test(path)
+
+const isExternalFile = (path: string): boolean =>
+  path.includes('/node_modules/') || DEFAULT_LIBRARY.test(path)
+
 /** Whether some declaration is in a package or in the default libraries. */
 function isExternal(symbol: Symbol): boolean {
-  return symbol.declarations.some(
-    ({ path }) => path.includes('/node_modules/') || DEFAULT_LIBRARY.test(path)
+  return symbol.declarations.some(({ path }) => isExternalFile(path))
+}
+
+const isProjectFile = (path: string): boolean =>
+  !isExternalFile(path) && !isDeclarationFile(path)
+
+/**
+ * Whether the code of the project declares a symbol. The declaration files that
+ * the project has describe the code of somebody else.
+ */
+function isFromProject(symbol: Symbol): boolean {
+  return (
+    symbol.declarations.length > 0 &&
+    symbol.declarations.every(({ path }) => isProjectFile(path))
   )
 }
+
+/** The same for a class. */
+const isProjectClass = (node: ClassLikeDeclaration): boolean =>
+  isProjectFile(node.getSourceFile().fileName)
 
 /** Whether some declaration is in the default libraries of TypeScript. */
 function isFromDefaultLibrary(symbol: Symbol): boolean {
@@ -180,10 +226,14 @@ function isFromDefaultLibrary(symbol: Symbol): boolean {
 
 export {
   findClassDeclaration,
+  findClassLikeDeclaration,
   findTypeAlias,
   getJsDocText,
   hasClassDeclaration,
+  isDeclarationFile,
   isExternal,
   isFromDefaultLibrary,
+  isFromProject,
   isHidden,
+  isProjectClass,
 }
