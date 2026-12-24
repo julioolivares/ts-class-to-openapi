@@ -1131,6 +1131,14 @@ Add the following configuration to the `tsconfig.json` file:
 }
 ```
 
+**Warning: "Class not found in any source file."**
+
+The library looks for the class, by its name, in the files that the `tsconfig.json` of the folder where the application starts includes. If it is not there, it does not throw: it only writes this warning, and the schema accepts any object. Check that:
+
+- The application starts in the folder that has the `tsconfig.json`
+- `include` or `files` have the file that declares the class
+- The source files are there: a deployment with only the compiled JavaScript does not have them
+
 **Empty schema generated**
 
 - For pure TypeScript classes: Verify that the class contains properties with correctly defined types
