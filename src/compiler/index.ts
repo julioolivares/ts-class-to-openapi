@@ -13,8 +13,7 @@
  */
 export * from './syntax.js'
 export { CachedChecker } from './checker.js'
-export { CompilerLostError, CompilerStartError } from './process.js'
 export { ProjectHost } from './project-host.js'
-export type { ProjectHostOptions, TimeLimits } from './project-host.js'
+export type { TimeLimits } from './project-host.js'
 export type { Project } from './project.js'
-export type { ClassMatch, IndexedFile, SourceIndex } from './sources.js'
+export type { ClassMatch, SourceIndex } from './sources.js'

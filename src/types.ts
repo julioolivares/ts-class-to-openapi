@@ -1,9 +1,5 @@
 import type * as ts from './compiler/index.js'
-type Property =
-  | ({ [key: string]: any } & { type: string } & {
-      description?: string | undefined
-    })
-  | SchemaType
+import type { TypeArguments } from './type-arguments.js'
 
 // Support for both regular schemas and $ref schemas (OpenAPI 3.1)
 type SchemaType =
@@ -16,15 +12,25 @@ type SchemaType =
   | ({ [key: string]: any } & { type: 'array' } & { items: SchemaType })
 
 /**
- * Information about a class-validator decorator found on a property.
+ * Information about a decorator found on a property or a class.
  * @interface DecoratorInfo
  */
 interface DecoratorInfo {
-  /** The name of the decorator (e.g., "IsString", "MinLength") */
+  /** The name of the decorator (e.g., "IsString", "Expose") */
   name: string
-  /** Arguments passed to the decorator */
-  arguments: any[]
+  /** The decorator in the source */
+  node: ts.Node
+  /** Arguments passed to the decorator, as they are written */
+  arguments: readonly ts.Node[]
 }
+
+/** What has some decorators: a property, or a class if there is no name. */
+type Decorated = Pick<PropertyInfo, 'owner' | 'decorators'> & {
+  readonly name?: string
+}
+
+/** What `plainToInstance` accepts, or what `instanceToPlain` returns. */
+type Direction = 'input' | 'output'
 
 /**
  * Information about a class property including its type and decorators.
@@ -33,47 +39,48 @@ interface DecoratorInfo {
 interface PropertyInfo {
   /** The name of the property */
   name: string
-  /** The TypeScript type of the property as a string */
-  type: string
+  /**
+   * What declares it: a property, a parameter of the constructor or a getter. Or
+   * what the class extends, if it has no class with a name to look at
+   */
+  declaration:
+    | ts.PropertyDeclaration
+    | ts.ParameterDeclaration
+    | ts.GetAccessorDeclaration
+    | ts.ExpressionWithTypeArguments
+  /** How its type is written, unless it is inferred */
+  typeNode?: ts.TypeNode | undefined
+  /** Its type, if the declaration does not say it */
+  checkedType?: ts.Type
+  /** The class that declares it, which may be a parent of the one described */
+  owner: ts.ClassLikeDeclaration
+  /** Meaning of the type parameters of that class, by name */
+  typeArguments: TypeArguments
   /** Array of decorators applied to this property */
   decorators: DecoratorInfo[]
   /** Whether the property is optional (has ? operator) */
   isOptional: boolean
-  /** Whether the property type is a generic type */
-  isGeneric: boolean
-
-  /** Whether the property type is a primitive type */
-  isPrimitive: boolean
-
-  /** Whether the property type is a class type */
-  isClassType?: boolean
-
-  /** Whether the property type is an array type */
-  isArray?: boolean
-
-  /** Whether the property type is an enum type */
-  isEnum?: boolean
-
-  /** The original TypeScript property declaration (optional) */
-  originalProperty: ts.PropertyDeclaration
-
-  /** Whether the property is a reference to another or yourselves schema */
-  isRef?: boolean
-
-  isTypeLiteral?: boolean
-
-  /** The class declaration reference when the property is a type literal with a class argument */
-  typeLiteralClassReference?: ts.ClassDeclaration
-
-  /** The class declaration reference when the property is a resolved generic type pointing to a class */
-  genericClassReference?: ts.ClassDeclaration | undefined
-
-  jsComment?: string | undefined
+  /** Whether it is private or protected, so only its decorators count */
+  isHidden: boolean
+  /** The text of its JSDoc comments */
+  description: string | undefined
 }
 
 /**
- * Configuration options of `transform`. Except for `sourceOptions`, only the
- * ones given in the first call are used.
+ * A property that is part of a schema, with the decorators that apply to it.
+ * @interface SchemaProperty
+ */
+interface SchemaProperty extends PropertyInfo {
+  /** Its name in the schema, which `@Expose()` may change */
+  key: string
+  /** Whether it is always there, unless it is optional */
+  canBeRequired: boolean
+}
+
+/**
+ * Configuration options of `transform`. `direction`, `typeArguments` and
+ * `sourceOptions` belong to each call. Of the rest, only the ones given in the
+ * first call are used.
  * @interface TransformerOptions
  */
 interface TransformerOptions {
@@ -88,6 +95,21 @@ interface TransformerOptions {
    * demand and then keeps running. The schemas already created are kept.
    */
   autoCleanup?: boolean
+
+  /**
+   * Which side of class-transformer the schema describes, in this class and in
+   * the ones inside it: what `plainToInstance` accepts (`'input'`) or what
+   * `instanceToPlain` returns (`'output'`). Without it, only the `@Expose()` and
+   * `@Exclude()` without `toClassOnly` or `toPlainOnly` apply.
+   */
+  direction?: 'input' | 'output'
+
+  /**
+   * What the type parameters of a generic class mean in this call: classes, or
+   * `String`, `Number`, `Boolean` and `Date` for those types. The ones that are
+   * missing use their default. Without it, the calls in the sources decide.
+   */
+  typeArguments?: readonly (abstract new (...args: any[]) => unknown)[]
 
   /** Options related to the source of the class being transformed */
   sourceOptions?:
@@ -111,8 +133,10 @@ interface TransformerOptions {
 
 export {
   type SchemaType,
-  type Property,
+  type Decorated,
   type DecoratorInfo,
+  type Direction,
   type PropertyInfo,
+  type SchemaProperty,
   type TransformerOptions,
 }

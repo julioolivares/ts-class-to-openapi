@@ -15,7 +15,6 @@ describe('Evaluation of Edge Cases', () => {
 
     // Public should be present
     assert.ok(props['publicProp'], 'Public property should be present')
-
   })
 
   it('should handle generic inheritance', () => {
@@ -36,21 +35,12 @@ describe('Evaluation of Edge Cases', () => {
     const { schema } = transform(paginatedModule.UserReference)
     const props = schema.properties || {}
 
-    assert.ok(props['rows'], 'rows property should be present')
+    // Its rows are the class itself
     assert.strictEqual(props['rows'].type, 'array', 'rows should be an array')
-    assert.ok(props['rows'].items, 'rows should have items')
-    assert.strictEqual(
-      props['rows'].items.type,
-      'object',
-      'items should have type object'
-    )
-    assert.ok(props['rows'].items.properties, 'items should have properties')
-
-    const rowProps = props['rows'].items.properties
-    assert.ok(rowProps['id'], 'id should be present')
-    assert.ok(rowProps['name'], 'name should be present')
-    assert.ok(rowProps['email'], 'email should be present')
-    assert.strictEqual(rowProps['name'].type, 'string')
-    assert.strictEqual(rowProps['email'].type, 'string')
+    assert.deepStrictEqual(props['rows'].items, {
+      $ref: '#/components/schemas/UserReference',
+    })
+    assert.strictEqual(props['name'].type, 'string')
+    assert.strictEqual(props['email'].type, 'string')
   })
 })

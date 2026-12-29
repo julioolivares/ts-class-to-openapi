@@ -12,7 +12,10 @@ import type { SourceCatalog } from './sources.js'
 /** Taken now so that fake timers installed later by tests do not replace them. */
 const { setTimeout, clearTimeout } = timers
 
-/** Compilers that all the copies of this module keep running in one process. */
+/**
+ * Compilers that all the copies of this module keep running in one process. The
+ * ones without `autoCleanup` do not count, and are never closed for this.
+ */
 const MAX_OPEN_PROJECTS = 2
 
 /**
@@ -23,7 +26,8 @@ const MAX_OPEN_PROJECTS = 2
  */
 const projectOpened = diagnostics.channel('ts-class-to-openapi:project-opened')
 
-export interface TimeLimits {
+/** In milliseconds. */
+interface TimeLimits {
   /** How long to wait before ending a compiler that nobody needs. */
   readonly idle: number
   /** How long the compiler may take to answer one request. */
@@ -38,12 +42,15 @@ const DEFAULT_LIMITS: TimeLimits = {
   startRetry: 30_000,
 }
 
-export interface ProjectHostOptions<View> {
+interface ProjectHostOptions<View> {
   readonly tsConfigPath: string
   /** Builds what `use` hands out, once per loaded project. */
   readonly createView: (project: Project) => View
-  /** Whether to end the compiler the first time that it is not being used. */
-  readonly closeWhenIdle: boolean
+  /**
+   * Whether the host may end the compiler on its own: the first time that nobody
+   * uses it, and when the other copies of this module open newer projects.
+   */
+  readonly autoCleanup: boolean
   /** Only tests need values other than the default ones. */
   readonly limits?: Partial<TimeLimits>
 }
@@ -64,7 +71,7 @@ let startFailure: CompilerStartError | undefined
  * all their classes at the start and never again, but if one comes back after
  * the compiler was ended for being idle, it will not be ended for that again.
  */
-export class ProjectHost<View> {
+class ProjectHost<View> {
   private readonly cwd = process.cwd()
   private readonly limits: TimeLimits
   /** Read only once, like the files of a program that never changes. */
@@ -72,14 +79,15 @@ export class ProjectHost<View> {
   private opened: { compiler: CompilerProcess; view: View } | undefined
   private idleTimer: NodeJS.Timeout | undefined
   private newerProjects = 0
-  private closeWhenIdle: boolean
+  /** False if the option is disabled, or once it has been done. */
+  private willCloseWhenIdle: boolean
   /** Classes of the last project. It is still valid when the host is closed. */
   catalog!: SourceCatalog
 
   /** @throws If the project cannot be loaded. */
   constructor(private readonly options: ProjectHostOptions<View>) {
     this.limits = { ...DEFAULT_LIMITS, ...options.limits }
-    this.closeWhenIdle = options.closeWhenIdle
+    this.willCloseWhenIdle = options.autoCleanup
     this.use(() => {})
   }
 
@@ -97,6 +105,7 @@ export class ProjectHost<View> {
     }
   }
 
+  /** Ends the compiler, if there is one. The next `use` starts another one. */
   readonly close = (): void => {
     projectOpened.unsubscribe(this.onProjectOpened)
     clearTimeout(this.idleTimer)
@@ -105,6 +114,7 @@ export class ProjectHost<View> {
     this.opened = undefined
   }
 
+  /** The view of the open project, which it opens if there is none. */
   private open(): View {
     if (this.opened?.compiler.isOpen) {
       this.idleTimer?.refresh()
@@ -129,11 +139,12 @@ export class ProjectHost<View> {
     }
 
     this.opened = { compiler, view }
-    if (this.options.closeWhenIdle) this.limitOpenProjects()
-    if (this.closeWhenIdle) this.scheduleClose()
+    if (this.options.autoCleanup) this.limitOpenProjects()
+    if (this.willCloseWhenIdle) this.scheduleClose()
     return view
   }
 
+  /** Starts a compiler, unless it has just failed to start. */
   private startCompiler(): CompilerProcess {
     if (startFailure) throw startFailure
     try {
@@ -149,14 +160,16 @@ export class ProjectHost<View> {
     }
   }
 
+  /** Ends the compiler once if nobody uses it, see the class. */
   private scheduleClose(): void {
     this.idleTimer = setTimeout(() => {
       this.close()
-      this.closeWhenIdle = false
+      this.willCloseWhenIdle = false
     }, this.limits.idle)
     this.idleTimer.unref()
   }
 
+  /** Closes the project when the other copies have opened enough newer ones. */
   private limitOpenProjects(): void {
     projectOpened.publish(undefined)
     this.newerProjects = 0
@@ -168,3 +181,5 @@ export class ProjectHost<View> {
     if (this.newerProjects >= MAX_OPEN_PROJECTS) this.close()
   }
 }
+
+export { ProjectHost, type TimeLimits }

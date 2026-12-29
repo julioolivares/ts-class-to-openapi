@@ -25,24 +25,24 @@ interface Client {
   close(): void
 }
 
-const describe = (error: unknown): string =>
+const getMessage = (error: unknown): string =>
   error instanceof Error ? error.message : String(error)
 
 /** The compiler could not be started, so trying again at once will not help. */
-export class CompilerStartError extends Error {
+class CompilerStartError extends Error {
   constructor(cause: unknown) {
     super(
-      `[ts-class-to-openapi] The TypeScript compiler could not be started: ${describe(cause)}`,
+      `[ts-class-to-openapi] The TypeScript compiler could not be started: ${getMessage(cause)}`,
       { cause }
     )
   }
 }
 
 /** The compiler ended, or stopped making sense, while it was being used. */
-export class CompilerLostError extends Error {
+class CompilerLostError extends Error {
   constructor(cause: unknown) {
     super(
-      `[ts-class-to-openapi] The TypeScript compiler stopped working: ${describe(cause)}`,
+      `[ts-class-to-openapi] The TypeScript compiler stopped working: ${getMessage(cause)}`,
       { cause }
     )
   }
@@ -54,12 +54,12 @@ export class CompilerLostError extends Error {
  * All the requests made through `api` are supervised: they have a time limit,
  * and they throw `CompilerLostError` if the process is not there to answer.
  */
-export class CompilerProcess {
+class CompilerProcess {
   readonly api: API
   private readonly client: Client
   private readonly watchdog: Watchdog | undefined
   private readonly ping: () => boolean
-  private open = true
+  private isClosed = false
 
   /**
    * @param requestTimeLimit Milliseconds a single request may take.
@@ -98,13 +98,13 @@ export class CompilerProcess {
 
   /** False once it is closed or its process is known to have ended. */
   get isOpen(): boolean {
-    return this.open
+    return !this.isClosed
   }
 
   /** Ends the process. Never throws and can be called repeatedly. */
   readonly close = (): void => {
-    if (!this.open) return
-    this.open = false
+    if (this.isClosed) return
+    this.isClosed = true
     process.off('exit', this.close)
     this.watchdog?.stop()
     try {
@@ -115,8 +115,9 @@ export class CompilerProcess {
     }
   }
 
+  /** Sends a request. If it fails, finds out if the compiler was lost. */
   private request<T>(send: () => T): T {
-    if (!this.open) throw new CompilerLostError('it is closed')
+    if (this.isClosed) throw new CompilerLostError('it is closed')
     try {
       return this.watch(send)
     } catch (error) {
@@ -135,6 +136,7 @@ export class CompilerProcess {
     }
   }
 
+  /** Limits the time of a request, unless there is no watchdog. */
   private watch<T>(send: () => T): T {
     return this.watchdog ? this.watchdog.watch(send) : send()
   }
@@ -177,7 +179,7 @@ function startClient(cwd: string): API {
         // Only if it did not find the compiler, which is what happens when the
         // application is bundled. It also refuses to run one that belongs to
         // another user, and that must be respected.
-        if (child || describe(error).startsWith('Refusing')) throw error
+        if (child || getMessage(error).startsWith('Refusing')) throw error
       }
     }
     const tsserverPath = findCompiler()
@@ -208,6 +210,7 @@ function startClient(cwd: string): API {
   }
 }
 
+/** Whether the system still has a process with this id. */
 function isRunning(pid: number | undefined): boolean {
   if (pid === undefined) return false
   try {
@@ -276,7 +279,10 @@ function follow(
 const readVersion = (manifest: string): unknown =>
   JSON.parse(readFileSync(manifest, 'utf8')).version
 
+/** Another name for the same file, if the file system ignores the case. */
 const swapCase = (text: string): string =>
   text.replace(/\w/g, char =>
     char === char.toUpperCase() ? char.toLowerCase() : char.toUpperCase()
   )
+
+export { CompilerLostError, CompilerProcess, CompilerStartError }
