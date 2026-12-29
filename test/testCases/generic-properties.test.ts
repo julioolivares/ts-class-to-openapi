@@ -93,23 +93,29 @@ describe('Generic types of the project in a property', () => {
 
   test('should be a reference inside themselves', () => {
     const tree = { $ref: '#/components/schemas/TreeOfString' }
+    assert.deepStrictEqual(schemaOf(HasTree).properties.tree, tree)
     assert.deepStrictEqual(
-      schemaOf(HasTree).properties.tree,
-      objectWith({ value: STRING, children: arrayOf(tree) })
+      JSON.parse(JSON.stringify(transform(HasTree).schemas)),
+      { TreeOfString: objectWith({ value: STRING, children: arrayOf(tree) }) }
     )
 
-    // With other arguments, they are not the same type yet
-    const reference = { $ref: '#/components/schemas/SwappedOfStringAndBoolean' }
-    assert.deepStrictEqual(
-      schemaOf(HasSwapped).properties.start,
-      objectWith(
-        {
-          a: STRING,
-          other: objectWith({ a: BOOLEAN, other: reference }, ['a']),
-        },
-        ['a']
-      )
-    )
+    // `Swapped<string, boolean>` has a `Swapped<boolean, string>`
+    const { schema, schemas } = transform(HasSwapped)
+    const refTo = (name: string): object => ({
+      $ref: `#/components/schemas/${name}`,
+    })
+    const [first, second] = [
+      'SwappedOfStringAndBoolean',
+      'SwappedOfBooleanAndString',
+    ] as const
+    assert.deepStrictEqual(schema.properties['start'], {
+      ...refTo(first),
+      description: undefined,
+    })
+    assert.deepStrictEqual(JSON.parse(JSON.stringify(schemas)), {
+      [first]: objectWith({ a: STRING, other: refTo(second) }, ['a']),
+      [second]: objectWith({ a: BOOLEAN, other: refTo(first) }, ['a']),
+    })
   })
 
   test('should stop after a few levels if they never repeat', () => {
@@ -433,18 +439,21 @@ describe('Generic types that contain themselves without an end', () => {
   /** Without its limits, the library would never return. */
   const TIMEOUT = 30_000
   const user = objectWith({ id: NUMBER })
-  const describeAll = (code: string, strict: boolean): Record<string, any> =>
+  const describeUses = (code: string, strict: boolean): Record<string, any> =>
     runInProject(
       {
         'tsconfig.json': JSON.stringify({ compilerOptions: { strict } }),
         'models.ts': `class User { id: number }\n${code}`,
       },
-      'print(transform(class Uses {}).schema.properties)',
+      `const { schema, schemas } = transform(class Uses {})
+       print({ properties: schema.properties, schemas })`,
       TIMEOUT
     )[0]
+  const describeAll = (code: string, strict: boolean): Record<string, any> =>
+    describeUses(code, strict)['properties']
 
   test('should end with unions and intersections of their parameter', () => {
-    const properties = describeAll(
+    const { properties, schemas } = describeUses(
       `
       class OrNull<T> { value: T; next?: OrNull<T | null> }
       class OrNothing<T> { value: T; next?: OrNothing<T | undefined> }
@@ -466,26 +475,27 @@ describe('Generic types that contain themselves without an end', () => {
       true
     )
     // Once the union has everything, it is always the same type
-    const nodeOf = (name: string, value: object): object =>
-      objectWith(
-        {
-          value: user,
-          next: objectWith(
-            { value, next: { $ref: `#/components/schemas/${name}` } },
-            ['value']
-          ),
-        },
-        ['value']
+    const last: Record<string, [name: string, value: object]> = {
+      orNull: ['OrNullOfUserOrNull', nullable(user)],
+      orNothing: ['OrNothingOfUserOrUndefined', user],
+      orText: ['OrTextOfStringOrUser', user],
+      and: ['AndOfA1AndUser', GENERIC],
+      either: ['EitherOfStringOrUserAndString', user],
+      swapped: ['SwappedOfStringOrUserAndStringOrUser', STRING],
+      byAlias: ['ByAliasOfUserOrNull', nullable(user)],
+    }
+    for (const [property, [name, value]] of Object.entries(last)) {
+      const next = { $ref: `#/components/schemas/${name}` }
+      assert.deepStrictEqual(
+        properties[property],
+        objectWith({ value: user, next }, ['value'])
       )
-    assert.deepStrictEqual(properties, {
-      orNull: nodeOf('OrNullOfUserOrNull', nullable(user)),
-      orNothing: nodeOf('OrNothingOfUserOrUndefined', user),
-      orText: nodeOf('OrTextOfStringOrUser', user),
-      and: nodeOf('AndOfA1AndUser', GENERIC),
-      either: nodeOf('EitherOfStringOrUserAndString', user),
-      swapped: nodeOf('SwappedOfStringOrUserAndStringOrUser', STRING),
-      byAlias: nodeOf('ByAliasOfUserOrNull', nullable(user)),
-    })
+      assert.deepStrictEqual(
+        schemas[name],
+        objectWith({ value, next }, ['value'])
+      )
+    }
+    assert.strictEqual(Object.keys(schemas).length, Object.keys(last).length)
   })
 
   test('should end in a subclass and with the option', () => {
@@ -496,25 +506,21 @@ describe('Generic types that contain themselves without an end', () => {
           export class Chain<T> { value: T; next?: Chain<T | null> }
           export class TextChain extends Chain<string> {}`,
       },
-      `print(transform(class TextChain {}).schema)
-       print(transform(class Chain {}, { typeArguments: [String] }).schema)`,
+      `print(transform(class TextChain {}))
+       print(transform(class Chain {}, { typeArguments: [String] }))`,
       TIMEOUT
     )
-    const text = objectWith(
-      {
-        value: STRING,
-        next: objectWith(
-          {
-            value: nullable(STRING),
-            next: { $ref: '#/components/schemas/ChainOfStringOrNull' },
-          },
-          ['value']
-        ),
+    const next = { $ref: '#/components/schemas/ChainOfStringOrNull' }
+    const text = {
+      schema: objectWith({ value: STRING, next }, ['value']),
+      schemas: {
+        ChainOfStringOrNull: objectWith({ value: nullable(STRING), next }, [
+          'value',
+        ]),
       },
-      ['value']
-    )
-    assert.deepStrictEqual(subclass, text)
-    assert.deepStrictEqual(option, text)
+    }
+    assert.deepStrictEqual(subclass, { name: 'TextChain', ...text })
+    assert.deepStrictEqual(option, { name: 'Chain', ...text })
   })
 
   test('should end as soon as an interface means the same as its container', () => {
@@ -536,7 +542,7 @@ describe('Generic types that contain themselves without an end', () => {
   })
 
   test('should keep a union that is directly inside the same one', () => {
-    const properties = describeAll(
+    const { properties, schemas } = describeUses(
       `
       type Maybe<T> = T | null
       type Or<A, B> = A | B
@@ -582,10 +588,12 @@ describe('Generic types that contain themselves without an end', () => {
       },
     })
     assert.deepStrictEqual(properties.orUsers, valueOf(arrayOf(user)))
-    const { chain, link } = properties
-    assert.deepStrictEqual(chain.properties.value, maybeUser)
-    assert.deepStrictEqual(chain.properties.next.properties.value, maybeUser)
-    assert.deepStrictEqual(link.properties.value, maybeUser)
+    assert.deepStrictEqual(properties.chain.properties.value, maybeUser)
+    assert.deepStrictEqual(
+      schemas.ChainOfUserOrNull.properties.value,
+      maybeUser
+    )
+    assert.deepStrictEqual(properties.link.properties.value, maybeUser)
   })
 
   test('should be any value if the argument is unknown', () => {

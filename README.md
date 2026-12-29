@@ -210,7 +210,7 @@ const schema = transform(User)
 
 #### Classes that contain themselves
 
-A class that is inside itself, directly or through others, is a `$ref` where it repeats:
+A class that is inside itself, directly or through others, is always a `$ref`. The rest of the classes are described in each place that has them:
 
 ```typescript
 class Node {
@@ -226,10 +226,11 @@ transform(Node)
 // "next": { "$ref": "#/components/schemas/Node" }, the schema that it returns
 ```
 
-`transform(List)` does not return the schema of `Node` as its own, so it comes in `schemas`, which is only there if the references need it:
+In `transform(List)`, `first` is a `$ref` to `Node` too. That is not the schema that it returns as its own, so it comes in `schemas`, which is only there if the references need it:
 
 ```typescript
 const { name, schema, schemas } = transform(List)
+// schema.properties.first: { "$ref": "#/components/schemas/Node" }
 // schemas: { Node: { "type": "object", "properties": { ... } } }
 
 const components = {
@@ -829,7 +830,7 @@ The following TypeScript types are automatically mapped to OpenAPI schema types:
 >
 > A union only has all its types if they are primitives, like `string | number` or `'a' | 'b'`. If any of them is a class, another object or an array, the schema has only the first one, on purpose: `User | Order` is `User`, and `string | string[]` is `string`. A property that may be one object or another is not a clear contract for an API, so declare a single type. A decorator that says which one it is wins: `@IsArray()` on `string | string[]` is the array.
 
-> **Generic types**: a class, interface or alias that your code declares has its own schema with its type arguments, at any place: `Wrapper<User>`, `Wrapper<User[]>[]` or `Wrapper<Wrapper<string>> | null`. A generic class inside itself with the same type arguments is a `$ref`. If they are different every time, like a `Grow<T>` with a `Grow<T[]>` inside, it is any object after a few levels.
+> **Generic types**: a class, interface or alias that your code declares has its own schema with its type arguments, at any place: `Wrapper<User>`, `Wrapper<User[]>[]` or `Wrapper<Wrapper<string>> | null`. A generic class that is inside itself with the same type arguments is a `$ref` everywhere, like any other class. If they are different every time, like a `Grow<T>` with a `Grow<T[]>` inside, it is any object after a few levels.
 >
 > Inside a generic class, the types that TypeScript works out from a type parameter are any object: `T['id']`, `keyof T` and conditional types like `T extends User ? string : number`. A mapped type like `{ [K in keyof T]: T[K] }` only has the names that the constraint of the parameter says, like the ones of `User` for `T extends User`, and each one is any object. In a generic interface or alias they have their own schema.
 

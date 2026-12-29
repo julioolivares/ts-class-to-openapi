@@ -85,42 +85,54 @@ const describeAll = (
      }`
   )
 
+const STRICT = '{ "compilerOptions": { "strict": true } }'
+
 describe('Circular references', () => {
-  test('should refer to the class of the schema when it repeats', () => {
+  test('should be a reference wherever the class is', () => {
     const [user, order] = describeAll(['User', 'Order'])
+    const orders = { type: 'array', items: ref('Order') }
+    const userSchema = objectWith({ id: NUMBER, orders })
+    const orderSchema = objectWith({ total: NUMBER, user: ref('User') })
     assert.deepStrictEqual(user, {
       name: 'User',
-      schema: objectWith({
-        id: NUMBER,
-        orders: {
-          type: 'array',
-          items: objectWith({ total: NUMBER, user: ref('User') }),
-        },
-      }),
+      schema: userSchema,
+      schemas: { Order: orderSchema },
     })
     assert.deepStrictEqual(order, {
       name: 'Order',
-      schema: objectWith({
-        total: NUMBER,
-        user: objectWith({
-          id: NUMBER,
-          orders: { type: 'array', items: ref('Order') },
-        }),
-      }),
+      schema: orderSchema,
+      schemas: { User: userSchema },
     })
   })
 
-  test('should return the other classes that contain themselves', () => {
+  test('should still describe the other classes in their place', () => {
+    const [node] = describeAll(
+      ['Node'],
+      `{ sourceOptions: { filePath: 'models.ts' } }`
+    )
     const [shop, shops] = describeAll(['Shop', 'Shops'])
-    const node = objectWith({ value: STRING, next: ref('Node') })
-    const schemas = { Node: node }
-    const main = objectWith({ main: node })
+    const nodeSchema = objectWith({ value: STRING, next: ref('Node') })
+    // There is nothing to add if it only refers to itself
+    assert.deepStrictEqual(node, { name: 'Node', schema: nodeSchema })
+
+    const schemas = { Node: nodeSchema }
+    const main = objectWith({ main: ref('Node') })
     assert.deepStrictEqual(shop, { name: 'Shop', schema: main, schemas })
     assert.deepStrictEqual(shops, {
       name: 'Shops',
-      schema: objectWith({ shop: main, mains: { type: 'array', items: node } }),
+      schema: objectWith({
+        shop: main,
+        mains: { type: 'array', items: ref('Node') },
+      }),
       schemas,
     })
+  })
+
+  test('should not depend on which class is described first', () => {
+    const names = ['User', 'Order', 'Shops', 'Node', 'Trees', 'Holder', 'Shop']
+    const results = describeAll(names)
+    const reversed = describeAll([...names].reverse())
+    assert.deepStrictEqual(reversed.reverse(), results)
   })
 
   test('should tell apart the classes with the same name', () => {
@@ -197,9 +209,7 @@ describe('Circular references', () => {
     assert.strictEqual(names.length, 3)
     assert.strictEqual(names[0], 'TreeOfJson')
     assert.deepStrictEqual(
-      Object.values(trees.schema.properties)
-        .map((tree: any) => tree.properties)
-        .map(({ next }) => next),
+      Object.values(trees.schema.properties),
       names.map(ref)
     )
   })
@@ -214,17 +224,12 @@ describe('Circular references', () => {
         class Growing<T> { value: T; other: Other<T> }
         class Other<T> { growing: Growing<T[]> }`,
     }) as [Result, Result]
-    const { meta } = envelope.schema.properties
-    assert.deepStrictEqual(meta.properties.lastError.properties, {
-      data: objectWith({ code: STRING }),
-      meta: ref('Meta'),
-    })
+    assert.deepStrictEqual(envelope.schema.properties['meta'], ref('Meta'))
     assert.deepStrictEqual(envelope.schemas, {
-      Meta: objectWith({
-        lastError: objectWith({
-          data: objectWith({ code: STRING }),
-          meta: ref('Meta'),
-        }),
+      Meta: objectWith({ lastError: ref('EnvelopeOfErrorInfo') }),
+      EnvelopeOfErrorInfo: objectWith({
+        data: objectWith({ code: STRING }),
+        meta: ref('Meta'),
       }),
     })
     assert.ok(growing.schema)
@@ -250,23 +255,27 @@ describe('Circular references', () => {
     const employee = objectWith({ name: STRING, manager: ref('Employee') })
     assert.deepStrictEqual(director, {
       name: 'Director',
-      schema: objectWith({ name: STRING, manager: employee, budget: NUMBER }),
+      schema: objectWith({
+        name: STRING,
+        manager: ref('Employee'),
+        budget: NUMBER,
+      }),
       schemas: { Employee: employee },
     })
 
     const row = objectWith({ id: NUMBER })
-    const next = objectWith({ row, next: ref('PageOfUser') })
+    const next = ref('PageOfUser')
     assert.deepStrictEqual(page, {
       name: 'UserPage',
       schema: objectWith({ row, next, title: STRING }),
-      schemas: { PageOfUser: next },
+      schemas: { PageOfUser: objectWith({ row, next }) },
     })
 
-    const related = objectWith({ related: ref('BaseOfString') })
+    const related = ref('BaseOfString')
     assert.deepStrictEqual(container, {
       name: 'TextContainer',
       schema: objectWith({ related, value: STRING }),
-      schemas: { BaseOfString: related },
+      schemas: { BaseOfString: objectWith({ related }) },
     })
   })
 
@@ -288,14 +297,15 @@ describe('Circular references', () => {
         'tsconfig.json': `{ "compilerOptions": { "strict": ${strict} } }`,
         'models.ts': models,
       }) as [Result]
-      for (const [name, tree] of Object.entries<any>(trees.schema.properties)) {
-        const { value, next } = tree.properties
-        const { schemas } = trees
-        const found = schemas?.[next.$ref.slice(PREFIX.length)]
-        assert.deepStrictEqual(found?.properties, { value, next }, name)
-      }
-      const { users, same } = trees.schema.properties
-      assert.deepStrictEqual(same, users)
+      const { properties } = trees.schema
+      const valueOf = (name: string): unknown =>
+        trees.schemas?.[properties[name].$ref.slice(PREFIX.length)]?.properties
+          .value
+      assert.deepStrictEqual(valueOf('users'), objectWith({ id: NUMBER }))
+      assert.deepStrictEqual(valueOf('orders'), objectWith({ total: NUMBER }))
+      assert.deepStrictEqual(valueOf('text'), STRING)
+      assert.deepStrictEqual(valueOf('nullable'), { type: ['string', 'null'] })
+      assert.deepStrictEqual(properties['same'], properties['users'])
       assert.strictEqual(Object.keys(trees.schemas ?? {}).length, 4)
     }
   })
@@ -334,6 +344,51 @@ describe('Circular references', () => {
       text: STRING,
       role: { type: 'string', enum: ['admin'] },
     })
+  })
+
+  test('should warn once about a schema that is too big', () => {
+    const names = Array.from({ length: 2100 }, (_, index) => `k${index}`)
+    const [uses, rec] = runInProject(
+      {
+        'tsconfig.json': STRICT,
+        'models.ts': `
+          interface Big { ${names.map(name => `${name}: { v: string }`).join('; ')} }
+          class Rec { big: Big; next: Rec }
+          class Leaf { big: Big }
+          class Uses { leaf: Leaf }`,
+      },
+      `for (const cls of [class Uses {}, class Rec {}]) {
+         const warnings = []
+         console.warn = message => warnings.push(message)
+         transform(cls)
+         print(warnings)
+       }`
+    )
+    assert.strictEqual(uses.length, 1)
+    assert.strictEqual(rec.length, 1)
+  })
+
+  test('should describe many related classes only once', () => {
+    const names = Array.from({ length: 40 }, (_, index) => `Entity${index}`)
+    const [entity] = describeAll(['Entity0'], '{}', {
+      'tsconfig.json': '{ "compilerOptions": { "strict": true } }',
+      'models.ts': names
+        .map(name => {
+          const others = names.map(other => `to${other}: ${other}[]`)
+          return `class ${name} { ${others.join('; ')} }`
+        })
+        .join('\n'),
+    }) as [Result]
+    assert.deepStrictEqual(Object.keys(entity.schemas ?? {}), names.slice(1))
+    for (const { properties } of [
+      entity.schema,
+      ...Object.values(entity.schemas ?? {}),
+    ]) {
+      assert.deepStrictEqual(
+        Object.values(properties),
+        names.map(name => ({ type: 'array', items: ref(name) }))
+      )
+    }
   })
 
   test('should describe the same as each class on its own', () => {

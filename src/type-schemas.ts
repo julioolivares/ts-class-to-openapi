@@ -54,6 +54,13 @@ const MAX_EXPANDED_OBJECTS = 2000
 /** How many times a generic type may contain itself with bigger arguments. */
 const MAX_NESTED_INSTANCES = 3
 
+/**
+ * The same for a class of a package, which may have many others that grow too,
+ * and nobody needs them. It is not 1 because a class may give another one bigger
+ * arguments that are always the same, and that ends by itself.
+ */
+const MAX_NESTED_OF_PACKAGE = 2
+
 const INDEX_KEYS = ts.TypeFlags.String | ts.TypeFlags.Number
 
 /** The place of a type inside the schema that is being built. */
@@ -66,6 +73,11 @@ interface TypeScope {
   readonly building: ts.ClassDeclaration
   /** The classes that contain this type, from the one the schema is for. */
   readonly classes: readonly DeclaredInstance[]
+  /**
+   * How many of `classes` are outside this schema. They are only there to know
+   * when a class that grows has to stop.
+   */
+  readonly outside: number
   /** The interfaces and other objects that contain this type. */
   readonly objects: readonly ScopedType[]
   /** The type aliases that contain this type. */
@@ -79,11 +91,12 @@ interface TypeScope {
   readonly direction: Direction | undefined
   /** The same ones for every class inside the schema. */
   readonly references: SchemaReferences
-  /**
-   * Whether it refers to every class that has a name in `references`. The main
-   * schema describes them again at each place, as it has always done.
-   */
-  readonly isShared: boolean
+  /** Whether a class is a reference, although it is not inside itself. */
+  readonly isReferred: (instance: DeclaredInstance) => boolean
+  /** Tells the user about a schema that is not complete. */
+  readonly warn: (message: string) => void
+  /** Called if a generic class that grows stops here, which depends on the place. */
+  readonly onStop: () => void
   /** Shared by the whole schema. */
   readonly expanded: { count: number }
 }
@@ -141,14 +154,29 @@ const getGenericType = (type: ts.Type): ts.Symbol | ts.Type | undefined =>
   (type.isTypeReference() ? type.getTarget() : undefined)
 
 /**
+ * The classes of packages at the end of a list. The ones before a class of the
+ * project do not make them grow: it is the project that writes their arguments.
+ */
+const getLastOfPackage = (
+  classes: readonly ClassInstance[]
+): readonly ClassInstance[] =>
+  classes.slice(
+    classes.findLastIndex(({ declaration }) => ts.isProjectClass(declaration)) +
+      1
+  )
+
+/**
  * Counts one more object of a schema, and returns whether it still fits.
  * @param kind What there are too many of, for the warning.
  */
-function countObject({ building, expanded }: TypeScope, kind: string): boolean {
+function countObject(
+  { building, expanded, warn }: TypeScope,
+  kind: string
+): boolean {
   if (expanded.count > MAX_EXPANDED_OBJECTS) return false
   expanded.count++
   if (expanded.count <= MAX_EXPANDED_OBJECTS) return true
-  console.warn(
+  warn(
     `[ts-class-to-openapi] ${building.name?.text ?? 'default'}: it has ` +
       `more than ${MAX_EXPANDED_OBJECTS} nested ${kind}, so the rest have no ` +
       'properties'
@@ -643,40 +671,34 @@ class TypeSchemas {
    * Whether a class is inside itself with other type arguments, and it is not
    * worth describing it again.
    */
-  private isTooDeep(instance: ClassInstance, scope: TypeScope): boolean {
-    const { declaration, typeArguments } = instance
-    const { classes, owner } = scope
+  private isTooDeep(instance: DeclaredInstance, scope: TypeScope): boolean {
+    const { classes, outside, owner, isReferred, onStop } = scope
     // The class that has the property is not one of them if it is a parent
     const isOwnerThere = classes.at(-1)?.declaration === owner.declaration
-    const containers = [...classes, ...(isOwnerThere ? [] : [owner])].filter(
-      container => container.declaration === declaration
-    )
-    if (containers.length === 0) return false
-    // A reference to a class of a package would not say which one it is
-    if (!ts.isProjectClass(declaration)) {
-      return [...typeArguments].some(entry => this.isOtherArgument(...entry))
-    }
-    if (this.comparer.findRepeated(instance, classes) !== -1) return false
-    const growth = this.comparer.countGrowth(instance, containers)
-    return (
-      growth >= MAX_NESTED_INSTANCES ||
+    const containers = isOwnerThere ? classes : [...classes, owner]
+    const isSameClass = ({ declaration }: ClassInstance): boolean =>
+      declaration === instance.declaration
+    if (!containers.some(isSameClass)) return false
+
+    const isProject = ts.isProjectClass(instance.declaration)
+    const growing = isProject ? containers : getLastOfPackage(containers)
+    const growth =
+      this.comparer.findRepeated(instance, classes) === -1
+        ? this.comparer.countGrowth(instance, growing.filter(isSameClass))
+        : 0
+    if (
+      growth >= (isProject ? MAX_NESTED_INSTANCES : MAX_NESTED_OF_PACKAGE) ||
       // Several classes inside each other grow without a practical limit
       (growth > 0 && !countObject(scope, 'generic classes'))
-    )
-  }
-
-  /** Whether a class gives its own type parameter another meaning. */
-  private isOtherArgument(
-    name: string,
-    { meaning, unknownLevels }: TypeArgument
-  ): boolean {
-    if (unknownLevels !== undefined) return false
-    const type =
-      'node' in meaning
-        ? this.checker.getTypeAtLocation(meaning.node)
-        : meaning.type
-    return !(
-      type.flags & ts.TypeFlags.TypeParameter && type.getSymbol()?.name === name
+    ) {
+      onStop()
+      return true
+    }
+    // A class of a package is only described inside itself as a reference
+    return (
+      !isProject &&
+      containers.slice(outside).some(isSameClass) &&
+      !isReferred(instance)
     )
   }
 

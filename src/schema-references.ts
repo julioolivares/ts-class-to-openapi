@@ -1,9 +1,6 @@
-import * as ts from './compiler/index.js'
-import type { AliasReader, ScopedCode } from './alias-reader.js'
+import type { InstanceKeys } from './instance-keys.js'
 import type { InstanceNames } from './instance-names.js'
-import type { ClassInstance, DeclaredInstance } from './type-arguments.js'
-import type { TypeComparer } from './type-comparer.js'
-import { getArrayElement } from './type-nodes.js'
+import type { DeclaredInstance } from './type-arguments.js'
 
 /** A class that other schemas refer to by its name. */
 interface ReferencedClass {
@@ -12,9 +9,6 @@ interface ReferencedClass {
   readonly classes: readonly DeclaredInstance[]
 }
 
-/** How many types inside each other may change a schema by how they are written. */
-const MAX_CODE_LEVELS = 6
-
 /**
  * The names of the classes that the references of one schema use. Each class has
  * a different one, and the same class always has the same.
@@ -22,14 +16,10 @@ const MAX_CODE_LEVELS = 6
 class SchemaReferences {
   private readonly byName = new Map<string, ReferencedClass>()
 
-  private readonly keys = new WeakMap<ClassInstance, string>()
-
   /** @param main The class that the schema is for, which keeps its own name. */
   constructor(
     main: DeclaredInstance,
-    private readonly checker: ts.CachedChecker,
-    private readonly comparer: TypeComparer,
-    private readonly aliases: AliasReader,
+    private readonly keys: InstanceKeys,
     private readonly names: InstanceNames
   ) {
     const name = main.declaration.name?.text ?? ''
@@ -46,7 +36,7 @@ class SchemaReferences {
       const other = classes.at(-1)!
       return (
         other.declaration === instance.declaration &&
-        this.getKey(other) === this.getKey(instance)
+        this.keys.getKey(other) === this.keys.getKey(instance)
       )
     })?.name
   }
@@ -65,52 +55,6 @@ class SchemaReferences {
     for (let next = 2; this.byName.has(name); next++) name = `${base}_${next}`
     this.byName.set(name, { name, classes })
     return name
-  }
-
-  /** A text that is equal for the same class if it also has the same schema. */
-  private getKey(instance: ClassInstance): string {
-    let key = this.keys.get(instance)
-    if (key === undefined) {
-      key = this.createKey(instance)
-      this.keys.set(instance, key)
-    }
-    return key
-  }
-
-  private createKey(instance: ClassInstance): string {
-    const written = [...instance.typeArguments.values()].map(
-      ({ meaning, typeArguments }) =>
-        'node' in meaning
-          ? this.readUnions({ node: meaning.node, typeArguments }, 0)
-          : ''
-    )
-    return JSON.stringify([this.comparer.getInstanceKey(instance), ...written])
-  }
-
-  /**
-   * What the schema takes from the code of a type and the checker does not tell:
-   * which type of a union is the first one, and `null` without
-   * `strictNullChecks`.
-   */
-  private readUnions(code: ScopedCode, level: number): string {
-    if (level >= MAX_CODE_LEVELS) return ''
-    const { code: single, first, isNullable } = this.aliases.readCode(code)
-    const { node, typeArguments } = single ?? first ?? {}
-    const prefix = isNullable ? 'null' : ''
-    if (!node) return prefix
-
-    const element = getArrayElement(node)
-    const parts = element
-      ? [element]
-      : ts.isTypeReferenceNode(node)
-        ? (node.typeArguments ?? [])
-        : []
-    const inside = parts.map(part =>
-      this.readUnions({ node: part, typeArguments }, level + 1)
-    )
-    const start = single ? '' : `${this.checker.getTypeAtLocation(node).id}:`
-    const text = inside.some(part => part !== '') ? `<${inside.join()}>` : ''
-    return `${prefix}${start}${text}`
   }
 }
 

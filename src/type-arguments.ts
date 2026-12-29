@@ -37,6 +37,27 @@ interface DeclaredInstance extends ClassInstance {
   readonly declaration: ts.ClassDeclaration
 }
 
+/**
+ * The same class, but its properties that are only a type parameter say what it
+ * means, although it is one of a package. The schema that several references
+ * share cannot depend on which of them is the first one.
+ */
+function forgetUnknownLevels(instance: DeclaredInstance): DeclaredInstance {
+  const { declaration, typeArguments } = instance
+  const isUnknown = ({ unknownLevels }: TypeArgument): boolean =>
+    unknownLevels !== undefined
+  if (![...typeArguments.values()].some(isUnknown)) return instance
+  return {
+    declaration,
+    typeArguments: new Map(
+      [...typeArguments].map(([name, { meaning, typeArguments }]) => [
+        name,
+        { meaning, typeArguments },
+      ])
+    ),
+  }
+}
+
 /** Finds what the type parameters of a class mean, from the code that says it. */
 class TypeArgumentReader {
   constructor(private readonly checker: ts.CachedChecker) {}
@@ -135,6 +156,7 @@ class TypeArgumentReader {
 }
 
 export {
+  forgetUnknownLevels,
   NO_TYPE_ARGUMENTS,
   TypeArgumentReader,
   type ClassInstance,

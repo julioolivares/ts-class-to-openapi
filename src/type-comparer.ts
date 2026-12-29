@@ -124,9 +124,7 @@ class TypeComparer {
     return classes.findIndex(
       other =>
         other.declaration === instance.declaration &&
-        // The ones of a package are only told apart by their name
-        (!ts.isProjectClass(other.declaration) ||
-          this.getInstanceKey(other) === this.getInstanceKey(instance))
+        this.getInstanceKey(other) === this.getInstanceKey(instance)
     )
   }
 

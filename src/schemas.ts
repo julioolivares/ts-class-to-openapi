@@ -380,13 +380,19 @@ function narrow(schema: Schema, type: string): void {
   schema.type = withNull(type, isNullable)
 }
 
-/** Sets the type that a decorator requires. It never removes `null`. */
+/**
+ * Sets the type that a decorator requires, which is never an object, so nothing
+ * remains of the one that the schema described. It never removes `null`.
+ */
 function setType(schema: Schema, type: string, format?: string): void {
   narrow(schema, type)
   // Each of the alternatives that remain already has the type
   if (schema.anyOf) return
   // The decorator decides, and nothing would be both things
   delete schema.$ref
+  delete schema.properties
+  delete schema.required
+  delete schema.additionalProperties
   schema.type = withNull(type, allowsNull(schema))
   if (format) schema.format = format
 }
@@ -415,18 +421,11 @@ function setValues(schema: Schema, values: readonly LiteralValue[]): void {
   schema.enum = allowsNull(schema) ? [...values, null] : [...values]
 }
 
-/**
- * Makes a schema only accept the values of an enum: it sets their type and the
- * list, and removes what described an object.
- */
+/** Makes a schema only accept the values of an enum, with the type of them. */
 function setEnum(schema: Schema, values: readonly LiteralValue[]): void {
   const [type, ...others] = new Set(values.map(value => typeof value))
   setType(schema, type && others.length === 0 ? type : 'string')
   setValues(schema, values)
-
-  delete schema.properties
-  delete schema.required
-  delete schema.additionalProperties
 }
 
 export {

@@ -317,12 +317,12 @@ describe('Unions with an object', () => {
 
   for (const strict of [true, false]) {
     test(`should only have the first type, strict: ${strict}`, () => {
-      const [properties] = runInProject(
+      const [{ schema, schemas }] = runInProject(
         {
           'tsconfig.json': JSON.stringify({ compilerOptions: { strict } }),
           'models.ts': MODELS,
         },
-        'print(transform(class Uses {}).schema.properties)'
+        'print(transform(class Uses {}))'
       )
       const user = objectWith({ id: NUMBER }, ['id'])
       const order = objectWith({ total: NUMBER }, ['total'])
@@ -340,7 +340,7 @@ describe('Unions with an object', () => {
         type: ['object', 'null'],
       })
 
-      assert.deepStrictEqual(properties, {
+      assert.deepStrictEqual(schema.properties, {
         user,
         order,
         nullable: nullable(order),
@@ -357,7 +357,10 @@ describe('Unions with an object', () => {
         maybe: nullable(order),
         holder: valueOf(user),
         shape: objectWith(shape, Object.keys(shape)),
-        loop: objectWith(
+        loop: reference,
+      })
+      assert.deepStrictEqual(schemas, {
+        Loop: objectWith(
           {
             next: { anyOf: [reference, { type: 'null' }] },
             other: nullable(user),

@@ -315,153 +315,177 @@ const pageOfUsers = (
 
 const CIRCULAR_REFERENCE = '2.1.0: circular references'
 
-/** Where each class was copied inside itself, by its place in the reference. */
-const COPIES: Readonly<Record<string, readonly string[]>> = {
-  'classes.test/entities/circular-reference-classes.ts#ClassA': [
-    'properties.nextRef.properties.nextRef.properties.nextRef',
-  ],
-  'classes.test/entities/circular-reference-classes.ts#ClassB': [
-    'properties.nextRef.properties.nextRef.properties.nextRef',
-  ],
-  'classes.test/entities/circular-reference-classes.ts#ClassC': [
-    'properties.nextRef.properties.nextRef.properties.nextRef',
-  ],
+const refTo = (name: string): string => `#/components/schemas/${name}`
+
+/** The class that each property described, by its place in the reference. */
+const COPIES: Readonly<Record<string, Readonly<Record<string, string>>>> = {
+  'classes.test/entities/circular-reference-classes.ts#ClassA': {
+    'properties.nextRef': 'ClassB',
+  },
+  'classes.test/entities/circular-reference-classes.ts#ClassB': {
+    'properties.nextRef': 'ClassC',
+  },
+  'classes.test/entities/circular-reference-classes.ts#ClassC': {
+    'properties.nextRef': 'ClassA',
+  },
   'classes.test/entities/circular-reference-classes.ts#DeepNestedProperClasses':
-    [
-      'properties.level1.properties.level2.properties.level3.properties.refToRoot',
-    ],
-  'classes.test/entities/circular-reference-classes.ts#Level1': [
-    'properties.level2.properties.level3.properties.refToRoot.properties.level1',
-  ],
-  'classes.test/entities/circular-reference-classes.ts#Level2': [
-    'properties.level3.properties.refToRoot.properties.level1.properties.level2',
-  ],
-  'classes.test/entities/circular-reference-classes.ts#Level3': [
-    'properties.refToRoot.properties.level1.properties.level2.properties.level3',
-  ],
-  'classes.test/entities/circular-reference-classes.ts#NestedMetadata': [
-    'properties.createdBy.properties.metadata',
-    'properties.modifiedBy.properties.metadata',
-  ],
-  'classes.test/entities/circular-reference-classes.ts#NodeClass': [
-    'properties.nodeData.properties.parentNode',
-  ],
-  'classes.test/entities/circular-reference-classes.ts#NodeDataClass': [
-    'properties.parentNode.properties.nodeData',
-  ],
+    {
+      'properties.level1': 'Level1',
+    },
+  'classes.test/entities/circular-reference-classes.ts#Level1': {
+    'properties.level2': 'Level2',
+  },
+  'classes.test/entities/circular-reference-classes.ts#Level2': {
+    'properties.level3': 'Level3',
+  },
+  'classes.test/entities/circular-reference-classes.ts#Level3': {
+    'properties.refToRoot': 'DeepNestedProperClasses',
+  },
+  'classes.test/entities/circular-reference-classes.ts#NestedMetadata': {
+    'properties.createdBy': 'SelfReferenceNestedClass',
+    'properties.modifiedBy': 'SelfReferenceNestedClass',
+  },
+  'classes.test/entities/circular-reference-classes.ts#NodeClass': {
+    'properties.nodeData': 'NodeDataClass',
+  },
+  'classes.test/entities/circular-reference-classes.ts#NodeDataClass': {
+    'properties.parentNode': 'NodeClass',
+  },
   'classes.test/entities/circular-reference-classes.ts#SelfReferenceNestedClass':
-    [
-      'properties.metadata.properties.createdBy',
-      'properties.metadata.properties.modifiedBy',
-    ],
-  'classes.test/entities/complex-circular-dependencies.ts#Category': [
-    'properties.posts.items.properties.categories.items',
-  ],
-  'classes.test/entities/complex-circular-dependencies.ts#Comment': [
-    'properties.author.properties.posts.items.properties.comments.items',
-    'properties.author.properties.comments.items',
-    'properties.post.properties.author.properties.comments.items',
-    'properties.post.properties.comments.items',
-  ],
-  'classes.test/entities/complex-circular-dependencies.ts#Group': [
-    'properties.members.items.properties.primaryGroup',
-    'properties.admin.properties.primaryGroup',
-  ],
-  'classes.test/entities/complex-circular-dependencies.ts#Post': [
-    'properties.author.properties.posts.items',
-    'properties.author.properties.comments.items.properties.post',
-    'properties.comments.items.properties.author.properties.posts.items',
-    'properties.comments.items.properties.post',
-    'properties.categories.items.properties.posts.items',
-  ],
-  'classes.test/entities/complex-circular-dependencies.ts#Profile': [
-    'properties.user.properties.profile',
-  ],
-  'classes.test/entities/complex-circular-dependencies.ts#User': [
-    'properties.posts.items.properties.author',
-    'properties.posts.items.properties.comments.items.properties.author',
-    'properties.comments.items.properties.author',
-    'properties.comments.items.properties.post.properties.author',
-    'properties.profile.properties.user',
-    'properties.primaryGroup.properties.members.items',
-    'properties.primaryGroup.properties.admin',
-  ],
+    {
+      'properties.metadata': 'NestedMetadata',
+    },
+  'classes.test/entities/complex-circular-dependencies.ts#Category': {
+    'properties.posts.items': 'Post',
+  },
+  'classes.test/entities/complex-circular-dependencies.ts#Comment': {
+    'properties.author': 'User',
+    'properties.post': 'Post',
+  },
+  'classes.test/entities/complex-circular-dependencies.ts#Group': {
+    'properties.members.items': 'User',
+    'properties.admin': 'User',
+  },
+  'classes.test/entities/complex-circular-dependencies.ts#Post': {
+    'properties.author': 'User',
+    'properties.comments.items': 'Comment',
+    'properties.categories.items': 'Category',
+  },
+  'classes.test/entities/complex-circular-dependencies.ts#Profile': {
+    'properties.user': 'User',
+  },
+  'classes.test/entities/complex-circular-dependencies.ts#User': {
+    'properties.posts.items': 'Post',
+    'properties.comments.items': 'Comment',
+    'properties.profile': 'Profile',
+    'properties.primaryGroup': 'Group',
+  },
   'classes.test/entities/evaluation/baePaginatedResponse-classes.ts#paginatedModule#UserReference':
-    ['properties.rows.items'],
-  'classes.test/entities/schema-validation-classes.ts#CircularA': [
-    'properties.b.properties.a',
-  ],
-  'classes.test/entities/schema-validation-classes.ts#CircularB': [
-    'properties.a.properties.b',
-  ],
-  'classes.test/entities/schema-validation-classes.ts#Level1': [
-    'properties.level2.properties.level3.properties.refToRoot.properties.level1',
-  ],
-  'byFilePath.test/entities/circular-reference-classes.ts#Level1': [
-    'properties.level2.properties.level3.properties.refToRoot.properties.level1',
-  ],
+    {
+      'properties.rows.items': 'UserReference',
+    },
+  'classes.test/entities/schema-validation-classes.ts#CircularA': {
+    'properties.b': 'CircularB',
+  },
+  'classes.test/entities/schema-validation-classes.ts#CircularB': {
+    'properties.a': 'CircularA',
+  },
+  'classes.test/entities/schema-validation-classes.ts#Level1': {
+    'properties.level2': 'Level2',
+  },
+  'byFilePath.test/entities/circular-reference-classes.ts#Level1': {
+    'properties.level2': 'Level2',
+  },
   'byFilePath.test/entities/generic-circular-classes.ts#SelfReferencingGenericClass':
-    ['properties.value'],
+    {
+      'properties.value': 'SelfReferencingGenericClass',
+    },
 }
 
-const selfReferences = Object.entries(COPIES).flatMap(([place, paths]) =>
-  paths.map((path): IntendedChange => ({
+const copiedClasses = Object.entries(COPIES).flatMap(([place, copies]) =>
+  Object.entries(copies).map(([path, name]): IntendedChange => ({
     item: CIRCULAR_REFERENCE,
-    reason: 'It refers to the class of the schema instead of copying it again',
+    reason: 'It refers to a class that contains itself, instead of copying it',
     path: `${place}.result.schema.${path}`,
     keys: {
       type: ['object', MISSING],
       properties: [ANY, MISSING],
       required: [ANY, MISSING],
-      $ref: [MISSING, `#/components/schemas/${place.split('#').at(-1)}`],
+      $ref: [MISSING, refTo(name)],
     },
   }))
 )
 
 /** `circular-references.test.ts` checks what is inside `schemas`. */
 const referencedClasses = [
-  'Category',
-  'Comment',
-  'Group',
-  'Post',
-  'Profile',
-  'User',
-].map((name): IntendedChange => ({
+  'classes.test/entities/circular-reference-classes.ts#ClassA',
+  'classes.test/entities/circular-reference-classes.ts#ClassB',
+  'classes.test/entities/circular-reference-classes.ts#ClassC',
+  'classes.test/entities/circular-reference-classes.ts#DeepNestedProperClasses',
+  'classes.test/entities/circular-reference-classes.ts#Level1',
+  'classes.test/entities/circular-reference-classes.ts#Level2',
+  'classes.test/entities/circular-reference-classes.ts#Level3',
+  'classes.test/entities/circular-reference-classes.ts#NestedMetadata',
+  'classes.test/entities/circular-reference-classes.ts#NodeClass',
+  'classes.test/entities/circular-reference-classes.ts#NodeDataClass',
+  'classes.test/entities/circular-reference-classes.ts#SelfReferenceNestedClass',
+  'classes.test/entities/circular-reference-classes.ts#SelfReferencingGenericClass',
+  'classes.test/entities/complex-circular-dependencies.ts#Category',
+  'classes.test/entities/complex-circular-dependencies.ts#Comment',
+  'classes.test/entities/complex-circular-dependencies.ts#Group',
+  'classes.test/entities/complex-circular-dependencies.ts#Post',
+  'classes.test/entities/complex-circular-dependencies.ts#Profile',
+  'classes.test/entities/complex-circular-dependencies.ts#User',
+  'classes.test/entities/generic-circular-classes.ts#SelfReferencingGenericClass',
+  'classes.test/entities/schema-validation-classes.ts#CircularA',
+  'classes.test/entities/schema-validation-classes.ts#CircularB',
+  'classes.test/entities/schema-validation-classes.ts#Level1',
+  'byFilePath.test/entities/generic-circular-classes.ts#GenericContainer',
+  'byFilePath.test/entities/circular-reference-classes.ts#Level1',
+  'byFilePath.test/entities/circular-reference-classes.ts#SelfReferencingGenericClass',
+  'byFilePath.test/entities/generic-circular-classes.ts#SelfReferencingGenericClass',
+].map((place): IntendedChange => ({
   item: CIRCULAR_REFERENCE,
   reason: 'It refers to classes that nothing returned',
-  path: `classes.test/entities/complex-circular-dependencies.ts#${name}.result`,
+  path: `${place}.result`,
   keys: { schemas: [MISSING, ANY] },
 }))
 
-/** `circular-references.test.ts` checks what these references are now. */
-const inheritedReferences = [
-  'classes.test/entities/circular-reference-classes.ts#SelfReferencingGenericClass',
-  'classes.test/entities/generic-circular-classes.ts#SelfReferencingGenericClass',
-  'byFilePath.test/entities/generic-circular-classes.ts#GenericContainer',
-  'byFilePath.test/entities/circular-reference-classes.ts#SelfReferencingGenericClass',
-  'byFilePath.test/entities/generic-circular-classes.ts#SelfReferencingGenericClass',
-].flatMap((place): IntendedChange[] => {
-  const reason = 'It has the type that the parent declares, not the subclass'
-  return [
-    {
-      item: CIRCULAR_REFERENCE,
-      reason,
-      path: `${place}.result.schema.properties.related`,
-      keys: {
-        $ref: [`#/components/schemas/${place.split('#').at(-1)}`, MISSING],
-        type: [MISSING, 'object'],
-        properties: [MISSING, ANY],
-        required: [MISSING, ANY],
-      },
-    },
-    {
-      item: CIRCULAR_REFERENCE,
-      reason,
-      path: `${place}.result`,
-      keys: { schemas: [MISSING, ANY] },
-    },
-  ]
-})
+/** `related`, which a parent class declares, by the place of the subclass. */
+const inheritedReferences = (
+  [
+    [
+      'classes.test/entities/circular-reference-classes.ts#SelfReferencingGenericClass',
+      'SelfReferencingGenericClass',
+      'GenericContainer',
+    ],
+    [
+      'classes.test/entities/generic-circular-classes.ts#SelfReferencingGenericClass',
+      'SelfReferencingGenericClass',
+      'GenericContainer',
+    ],
+    [
+      'byFilePath.test/entities/generic-circular-classes.ts#GenericContainer',
+      'GenericContainer',
+      'BaseContainerOfT',
+    ],
+    [
+      'byFilePath.test/entities/circular-reference-classes.ts#SelfReferencingGenericClass',
+      'SelfReferencingGenericClass',
+      'GenericContainer',
+    ],
+    [
+      'byFilePath.test/entities/generic-circular-classes.ts#SelfReferencingGenericClass',
+      'SelfReferencingGenericClass',
+      'BaseContainerOfSelfReferencingGenericClass',
+    ],
+  ] as const
+).map(([place, before, now]): IntendedChange => ({
+  item: CIRCULAR_REFERENCE,
+  reason: 'It has the type that the parent declares, not the subclass',
+  path: `${place}.result.schema.properties.related`,
+  keys: { $ref: [refTo(before), refTo(now)] },
+}))
 
 export const intendedChanges: readonly IntendedChange[] = [
   isNumber,
@@ -474,7 +498,7 @@ export const intendedChanges: readonly IntendedChange[] = [
   ...binaries,
   unreadableEnums,
   ...pageOfUsers,
-  ...selfReferences,
+  ...copiedClasses,
   ...referencedClasses,
   ...inheritedReferences,
 ]

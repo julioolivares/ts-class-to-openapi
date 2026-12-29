@@ -1,5 +1,7 @@
 import type * as ts from './compiler/index.js'
 import { AliasReader } from './alias-reader.js'
+import { CircularClasses } from './circular-classes.js'
+import type { ClassLinks, ReachedClasses } from './circular-classes.js'
 import { findClass } from './class-finder.js'
 import { ClassMembers, readDecorators } from './class-members.js'
 import { ConstantReader } from './constant-reader.js'
@@ -9,13 +11,14 @@ import { EnumReader } from './enum-reader.js'
 import { ExposureReader } from './exposure-reader.js'
 import { GivenTypeArgumentReader } from './given-type-arguments.js'
 import type { GivenTypeArguments } from './given-type-arguments.js'
+import { InstanceKeys } from './instance-keys.js'
 import { InstanceNames } from './instance-names.js'
 import { PropertyRules } from './property-rules.js'
 import { SchemaReferences } from './schema-references.js'
 import { createReference, findReferences, resolveUnions } from './schemas.js'
 import type { Schema } from './schemas.js'
 import { TransformCalls } from './transform-calls.js'
-import { NO_TYPE_ARGUMENTS, TypeArgumentReader } from './type-arguments.js'
+import { forgetUnknownLevels, TypeArgumentReader } from './type-arguments.js'
 import type { DeclaredInstance, TypeArguments } from './type-arguments.js'
 import { TypeComparer } from './type-comparer.js'
 import { TypeSchemas } from './type-schemas.js'
@@ -29,7 +32,10 @@ import type {
 import { isRequired, ValidationRules } from './validation-rules.js'
 
 /** What the scopes of all the properties of one schema have in common. */
-type SchemaScope = Pick<TypeScope, 'direction' | 'references' | 'isShared'>
+type SchemaScope = Pick<
+  TypeScope,
+  'direction' | 'references' | 'isReferred' | 'warn' | 'onStop'
+>
 
 /** The schema of a class, and the ones that it needs. */
 interface BuiltSchema {
@@ -41,6 +47,11 @@ interface BuiltSchema {
   readonly schemas?: Record<string, SchemaType>
 }
 
+/** A class with its schema, and the names of the classes that it refers to. */
+interface DescribedClass extends ClassLinks {
+  readonly schema: SchemaType
+}
+
 /**
  * Builds the schemas of the classes of one loaded project.
  *
@@ -50,11 +61,11 @@ interface BuiltSchema {
  * together with it.
  */
 class SchemaBuilder {
-  private readonly checker: ts.CachedChecker
-
-  private readonly aliases: AliasReader
+  private readonly instanceKeys: InstanceKeys
 
   private readonly instanceNames: InstanceNames
+
+  private readonly circularClasses: CircularClasses
 
   private readonly sources: ts.SourceIndex
 
@@ -83,7 +94,6 @@ class SchemaBuilder {
    * about, which the next project does not have to repeat.
    */
   constructor({ checker, sources }: ts.Project, ambiguousClasses: Set<string>) {
-    this.checker = checker
     const typeArguments = new TypeArgumentReader(checker)
     const aliases = new AliasReader(checker, typeArguments)
     const constants = new ConstantReader(checker)
@@ -91,11 +101,21 @@ class SchemaBuilder {
     // The same one for all the decorators, because it remembers its warnings
     const warnings = new DecoratorWarnings()
 
-    this.aliases = aliases
-    this.instanceNames = new InstanceNames(checker)
     this.sources = sources
     this.members = new ClassMembers(checker, sources, typeArguments)
     this.comparer = new TypeComparer(checker)
+    this.instanceKeys = new InstanceKeys(checker, this.comparer, aliases)
+    this.instanceNames = new InstanceNames(checker)
+    this.circularClasses = new CircularClasses(
+      this.instanceKeys,
+      (instance, direction, isFollowed) =>
+        this.describeAll(
+          instance,
+          // Only the schemas that somebody receives have warnings
+          { direction, isReferred: () => true, warn: () => {} },
+          isFollowed
+        )
+    )
     this.transformCalls = new TransformCalls(
       checker,
       sources,
@@ -154,43 +174,70 @@ class SchemaBuilder {
     return this.givenTypeArguments.read(classNode, classes)
   }
 
-  /** Builds new schemas, which share nothing with the ones built before. */
+  /**
+   * Builds new schemas, which share nothing with the ones built before. The
+   * classes that contain themselves are always a reference, and the rest are
+   * described in each place that has them.
+   */
   buildSchema(
     classNode: ts.ClassDeclaration,
     typeArguments: TypeArguments,
     direction: Direction | undefined
   ): BuiltSchema {
     const main: DeclaredInstance = { declaration: classNode, typeArguments }
+    const { classes } = this.describeAll(main, {
+      direction,
+      isReferred: instance =>
+        this.circularClasses.isCircular(
+          forgetUnknownLevels(instance),
+          direction
+        ),
+      warn: message => console.warn(message),
+    })
+    const [[, { schema }], ...others] = [...classes] as [
+      [string, DescribedClass],
+      ...[string, DescribedClass][],
+    ]
+    if (others.length === 0) return { schema }
+    const schemas = others.map(([name, other]) => [name, other.schema] as const)
+    return { schema, schemas: Object.fromEntries(schemas) }
+  }
+
+  /**
+   * Describes a class, and then the ones that the references need, by name.
+   * @param isNeeded Which of those have to be described.
+   */
+  private describeAll(
+    main: DeclaredInstance,
+    scope: Omit<SchemaScope, 'references' | 'onStop'>,
+    isNeeded = (_: DeclaredInstance): boolean => true
+  ): ReachedClasses<DescribedClass> {
     const references = new SchemaReferences(
       main,
-      this.checker,
-      this.comparer,
-      this.aliases,
+      this.instanceKeys,
       this.instanceNames
     )
-    const schema = this.describeWhole([main], {
-      direction,
-      references,
-      isShared: false,
-    })
-
-    const schemas = new Map<string, SchemaType>()
-    // It grows while the schemas refer to more classes
-    const names = new Set(findReferences(schema))
-    for (const name of names) {
-      const classes = references.get(name)?.classes
-      if (!classes || classes[0] === classes.at(-1)) continue
-      const described = this.describeWhole(classes, {
-        direction,
-        references,
-        isShared: true,
-      })
-      schemas.set(name, described)
-      for (const other of findReferences(described)) names.add(other)
+    const classes = new Map<string, DescribedClass>()
+    let isComplete = true
+    const onStop = (): void => {
+      isComplete = false
     }
-    return schemas.size > 0
-      ? { schema, schemas: Object.fromEntries(schemas) }
-      : { schema }
+    // It grows while the schemas refer to more classes
+    const names = new Set([references.getName([main])])
+    for (const name of names) {
+      const { classes: containers } = references.get(name)!
+      const instance = containers.at(-1)!
+      if (instance !== main && !isNeeded(instance)) continue
+      const schema = this.describeWhole(containers, {
+        ...scope,
+        references,
+        onStop,
+      })
+      const mentioned = findReferences(schema)
+      classes.set(name, { instance, schema, mentioned })
+      for (const other of mentioned) names.add(other)
+    }
+    return { classes, isComplete }
   }
 
   /**
@@ -204,6 +251,7 @@ class SchemaBuilder {
     const schema = this.describeInstance({
       ...scope,
       classes,
+      outside: classes.length - 1,
       objects: [],
       aliases: [],
       expanded: { count: 0 },
@@ -220,16 +268,22 @@ class SchemaBuilder {
   ): Schema {
     if (!declaration.name) return { type: 'object' }
 
-    const { classes, references, isShared } = scope
+    const { classes, outside, references, isReferred } = scope
     const instance: DeclaredInstance = { declaration, typeArguments }
-    const repeated = this.comparer.findRepeated(instance, classes)
+    // The ones outside this schema do not count: it says the same in any place
+    const repeated = this.comparer.findRepeated(
+      instance,
+      classes.slice(outside)
+    )
     if (repeated !== -1) {
-      return createReference(references.getName(classes.slice(0, repeated + 1)))
+      const containers = classes.slice(0, outside + repeated + 1)
+      return createReference(references.getName(containers))
     }
-    const name = isShared ? references.findName(instance) : undefined
-    return name
-      ? createReference(name)
-      : this.describeInstance({ ...scope, classes: [...classes, instance] })
+    if (isReferred(instance)) {
+      const referred = [...classes, forgetUnknownLevels(instance)]
+      return createReference(references.getName(referred))
+    }
+    return this.describeInstance({ ...scope, classes: [...classes, instance] })
   }
 
   /** Describes the last one of the classes of a scope. */
