@@ -44,6 +44,8 @@ const DEFAULT_LIMITS: TimeLimits = {
 
 interface ProjectHostOptions<View> {
   readonly tsConfigPath: string
+  /** Folder that the tsconfig is relative to, the working one by default. */
+  readonly cwd?: string
   /** Builds what `use` hands out, once per loaded project. */
   readonly createView: (project: Project) => View
   /**
@@ -72,7 +74,7 @@ let startFailure: CompilerStartError | undefined
  * the compiler was ended for being idle, it will not be ended for that again.
  */
 class ProjectHost<View> {
-  private readonly cwd = process.cwd()
+  private readonly cwd: string
   private readonly limits: TimeLimits
   /** Read only once, like the files of a program that never changes. */
   private config: ProjectConfig | undefined
@@ -86,6 +88,7 @@ class ProjectHost<View> {
 
   /** @throws If the project cannot be loaded. */
   constructor(private readonly options: ProjectHostOptions<View>) {
+    this.cwd = options.cwd ?? process.cwd()
     this.limits = { ...DEFAULT_LIMITS, ...options.limits }
     this.willCloseWhenIdle = options.autoCleanup
     this.use(() => {})

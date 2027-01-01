@@ -229,6 +229,19 @@ class SourceIndex {
     return matches.filter(({ fileIndex }) => files.includes(fileIndex))
   }
 
+  /** Top level classes with a name of the chosen files, in program order. */
+  findClassesIn(isIncluded: (fileName: string) => boolean): ClassDeclaration[] {
+    return this.catalog.fileNames.flatMap((fileName, fileIndex) =>
+      !isDeclarationFile(fileName) &&
+      !fileName.includes('/node_modules/') &&
+      isIncluded(fileName)
+        ? this.classesIn(fileIndex)
+            .map(({ node }) => node)
+            .filter(({ name }) => name)
+        : []
+    )
+  }
+
   /** Files where the name `transform` appears, in program order. */
   filesMentioningTransform(): IndexedFile[] {
     return this.catalog.filesMentioningTransform.flatMap(fileIndex =>

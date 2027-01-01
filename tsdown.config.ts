@@ -5,7 +5,8 @@ export default defineConfig({
   outDir: './dist',
   tsconfig: './tsconfig.json',
   format: {
-    esm: {},
+    // The command line is only ESM, because nobody imports it
+    esm: { entry: ['./src/index.ts', './src/cli.ts'] },
     // The TypeScript client is only published as ESM. Tools that run CommonJS
     // in a module system of their own, like Jest, cannot `require` it, so this
     // build includes it, together with its license.

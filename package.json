@@ -6,6 +6,9 @@
   "main": "./dist/index.cjs",
   "module": "./dist/index.mjs",
   "types": "./dist/index.d.mts",
+  "bin": {
+    "ts-class-to-openapi": "./dist/cli.mjs"
+  },
   "packageManager": "pnpm@10.17.1",
   "exports": {
     ".": {
