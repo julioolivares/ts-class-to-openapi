@@ -146,7 +146,8 @@ describe('Comparison with the reference', () => {
 
 /**
  * The types are checked by `tsc --noEmit`, not when the tests run. These are the
- * declarations of the published 1.6.0, and the only options added since then.
+ * declarations of the published 1.6.0, and the only options that changed since
+ * then.
  */
 type Equal<A, B> =
   (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2
@@ -175,7 +176,11 @@ type TransformWith<Options> = <T>(
 
 type PublishedTransform = TransformWith<PublishedOptions>
 
-interface CurrentOptions extends PublishedOptions {
+interface CurrentOptions extends Omit<PublishedOptions, 'sourceOptions'> {
+  /** `packageName` was required with a type that has no values up to 2.1.0. */
+  sourceOptions?:
+    | { isExternal: true; packageName: string; filePath?: string }
+    | { isExternal: false; packageName?: never; filePath?: string }
   /** Added in 2.1.0. */
   direction?: 'input' | 'output'
   /** Added in 2.1.0. */

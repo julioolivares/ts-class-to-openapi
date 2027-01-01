@@ -20,4 +20,12 @@ describe('Class Name Collision Handling', () => {
     assert.strictEqual(schema.properties?.['prop2'].type, 'number')
     assert.strictEqual(schema.properties?.['prop3'].type, 'number')
   })
+
+  it('should choose the file without a package name', () => {
+    const { schema } = transform(StringClass, {
+      sourceOptions: { isExternal: false, filePath: 'collision/number-props' },
+    })
+
+    assert.strictEqual(schema.properties?.['prop1'].type, 'number')
+  })
 })
