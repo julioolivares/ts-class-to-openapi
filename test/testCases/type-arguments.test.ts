@@ -160,6 +160,20 @@ describe('Option typeArguments', () => {
     }
   })
 
+  test('should use any object for Date in a project that has no libraries', () => {
+    const [schema] = runInProject(
+      {
+        'tsconfig.json': '{ "compilerOptions": { "noLib": true } }',
+        'page.ts': 'export class Page<T> { row: T }',
+      },
+      'print(transform(class Page {}, { typeArguments: [Date] }).schema)'
+    )
+
+    assert.deepStrictEqual(schema.properties, {
+      row: { type: 'object', additionalProperties: true },
+    })
+  })
+
   test('should reject what is not a list of classes before doing anything', () => {
     const started = compilersStartedBy(() => {
       const sparse = [, GivenUser]
@@ -260,6 +274,7 @@ describe('Calls with other type arguments', () => {
   test('should not say anything if there is no doubt', () => {
     const cases: [calls: string, row: object, cls?: string][] = [
       ['transform(Page<User>)', user],
+      ['transform(); transform(Page<User>)', user],
       [
         `import { User as Same } from './models.js'
          transform(Page<Same>); transform(Page<User>)`,
@@ -274,6 +289,7 @@ describe('Calls with other type arguments', () => {
         ['{ page: Pair<User> }', '{ page: Pair<User> }'],
         ["{ [K in 'a']: User }", "{ [K in 'a']: User }"],
         ['{ list: readonly User[] }', '{ list: readonly User[] }'],
+        ['{ value: typeof User }', '{ value: typeof User }'],
       ].map(([one, other]): [string, object] => [
         `transform(Page<${one}>); transform(Page<${other}>)`,
         ANY,
@@ -296,6 +312,8 @@ describe('Calls with other type arguments', () => {
       ["{ a: 'x y' }", "{ a: 'xy' }"],
       ['{ a: [1, 2] }', '{ a: [12] }'],
       ['{ a: keyof User[] }', '{ a: readonly User[] }'],
+      ['{ a: string[] }', '{ a: [string] }'],
+      ['{ a: typeof User }', '{ a: typeof Order }'],
     ]
     for (const [one, other] of cases) {
       const { warnings } = transformPage(

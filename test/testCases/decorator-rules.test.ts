@@ -152,6 +152,49 @@ describe('Decorators without a value', () => {
     )
   })
 
+  test('should omit what the code of an object does not say', () => {
+    const { properties, warnings } = transformSample(`
+      const KEY = 'max'
+      const COMPUTED = { [KEY]: 5 }
+      const GETTER = { get max() { return 5 } }
+      export class Sample {
+        @Max(COMPUTED.max) computed: number
+        @Max(GETTER.max) getter: number
+        @Max(missing) missing: number
+        @MinLength('a' - 'b') text: string
+      }`)
+
+    const number = { type: 'number', format: 'integer' }
+    assert.deepStrictEqual(properties, {
+      computed: number,
+      getter: number,
+      missing: number,
+      text: { type: 'string' },
+    })
+    assert.strictEqual(warnings.length, 4)
+  })
+
+  test('should read enums and objects without as const', () => {
+    const { properties } = transformSample(`
+      enum Color { Red = 'red', Blue = 'blue' }
+      const KINDS = { a: 'one', b: 'two' }
+      const SIZES = { small: 1, large: 2, isOpen: true }
+      export class Sample {
+        @IsEnum(Color) color: (Color)
+        @IsEnum(Color, { each: true }) colors: (Color)[]
+        @IsEnum(Color) nullable: (Color | null)
+        @IsEnum(KINDS) kind: string
+        @IsEnum(SIZES) size: number
+      }`)
+
+    const color = { type: 'string', enum: ['red', 'blue'] }
+    assert.deepStrictEqual(properties.color, color)
+    assert.deepStrictEqual(properties.colors.items, color)
+    assert.deepStrictEqual(properties.nullable.enum, ['red', 'blue', null])
+    assert.deepStrictEqual(properties.kind.enum, ['one', 'two'])
+    assert.deepStrictEqual(properties.size.enum, [1, 2])
+  })
+
   test('should warn about a parent that has no name', () => {
     const [schema, warnings] = runInProject(
       {

@@ -2,6 +2,7 @@ import { test, describe } from 'node:test'
 import assert from 'node:assert'
 import { spawn } from 'node:child_process'
 import type { ChildProcess } from 'node:child_process'
+import { version } from 'typescript'
 import { SchemaTransformer } from '../../src/transformer.js'
 import { Watchdog } from '../../src/compiler/watchdog.js'
 import {
@@ -290,6 +291,66 @@ describe('Compilers that are hard to start', () => {
     )
 
     assert.deepStrictEqual(results, ['failed', 'failed', 'started'])
+  })
+
+  test('should run the program of each platform', () => {
+    const long = 'long'.repeat(50)
+    const manifest = JSON.stringify({ version })
+    const [windows, windowsLong, linux] = runInProject(
+      {
+        ...files,
+        'short/package.json': manifest,
+        [`${long}/package.json`]: manifest,
+      },
+      `${SETUP}
+       hideCompiler()
+       const { resolve } = await import('node:path')
+       const { SchemaTransformer } = await import(${JSON.stringify(transformerUrl.href)})
+       childProcess.spawn = path => {
+         print(path)
+         throw new Error('It is not a real one')
+       }
+       for (const [platform, folder] of [
+         ['win32', 'short'], ['win32', '${long}'], ['linux', '${long}']
+       ]) {
+         Object.defineProperty(process, 'platform', { value: platform })
+         nodeModule.createRequire = () => ({
+           resolve: () => resolve(folder, 'package.json')
+         })
+         try {
+           new SchemaTransformer(undefined, {}, { startRetry: 0 })
+         } catch {}
+         await new Promise(resolve => setTimeout(resolve, 50))
+       }`
+    )
+
+    assert.match(windows, /^(?!\\\\).*short[\\/]lib[\\/]tsc\.exe$/)
+    assert.match(windowsLong, /^\\\\\?\\.*[\\/]lib[\\/]tsc\.exe$/)
+    assert.match(linux, /^(?!\\\\).*[\\/]lib[\\/]tsc$/)
+  })
+
+  test('should ignore the errors of the thread that watches it', () => {
+    const results = runInProject(
+      files,
+      `${SETUP}
+       const { EventEmitter } = await import('node:events')
+       const { SchemaTransformer } = await import(${JSON.stringify(transformerUrl.href)})
+       threads.Worker = class extends EventEmitter {
+         constructor() {
+           super()
+           setTimeout(() => this.emit('error', new Error('No memory')), 10)
+         }
+         unref() {}
+         terminate() { return Promise.reject(new Error('It has ended')) }
+       }
+       nodeModule.syncBuiltinESMExports()
+       const transformer = new SchemaTransformer(undefined, {}, { idle: 50 })
+       print(Object.keys(transformer.transform(User).schema.properties))
+       // Any of the two errors would end the process before this
+       setTimeout(() => print('still running'), 300)`
+    )
+
+    assert.deepStrictEqual(results, [['id'], 'still running'])
   })
 
   test('should work without threads to watch the compiler', () => {
