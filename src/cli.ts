@@ -131,6 +131,6 @@ function checkFileNames(names: readonly string[]): void {
 try {
   run()
 } catch (error) {
-  console.error(`✖ ${error instanceof Error ? error.message : String(error)}`)
+  console.error(`✖ ${(error as Error).message}`)
   process.exitCode = 1
 }

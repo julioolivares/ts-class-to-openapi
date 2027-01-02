@@ -74,7 +74,7 @@ class TransformCalls {
 
   /** The calls for a class, except for the ones that say it in their options. */
   private findCalls(classNode: ts.ClassDeclaration): readonly TransformCall[] {
-    const name = classNode.name?.text ?? ''
+    const name = classNode.name!.text
     this.index ??= this.buildIndex()
     const calls = this.index.get(name) ?? []
     if (calls.length === 0) return calls
