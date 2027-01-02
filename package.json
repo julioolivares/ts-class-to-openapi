@@ -28,10 +28,10 @@
     "LICENSE"
   ],
   "scripts": {
-    "test": "tsx --test test/testCases/*.test.ts",
+    "test": "tsx --test --test-concurrency=8 test/testCases/*.test.ts",
     "prettier": "prettier --write ./src/",
     "test:watch": "tsx --inspect --test --watch test/testCases/*.test.ts",
-    "test:coverage": "tsdown --config tsdown.coverage.config.ts --log-level warn && node --import ./test/coverage-build.mjs --test --experimental-test-coverage --test-coverage-lines=99 --test-coverage-branches=95 --test-coverage-functions=95 --test-coverage-include=coverage/dist/** --test-coverage-exclude=coverage/dist/package.json.mjs test/testCases/*.test.ts",
+    "test:coverage": "tsdown --config tsdown.coverage.config.ts --log-level warn && node --import ./test/coverage-build.mjs --test --experimental-test-coverage --test-coverage-lines=99 --test-coverage-branches=98 --test-coverage-functions=98 --test-concurrency=8 --test-coverage-include=coverage/dist/** --test-coverage-exclude=coverage/dist/package.json.mjs test/testCases/*.test.ts",
     "build": "tsc --noEmit && tsdown",
     "build:watch": "rm -rf dist && tsdown --watch",
     "dev": "tsx --inspect --watch ./src/run.ts",

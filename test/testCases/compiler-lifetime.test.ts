@@ -294,7 +294,8 @@ describe('Compilers that are hard to start', () => {
   })
 
   test('should run the program of each platform', () => {
-    const long = 'long'.repeat(50)
+    // Enough by itself, because the temporary folder of Linux is short: `/tmp`
+    const long = 'long'.repeat(60)
     const manifest = JSON.stringify({ version })
     const [windows, windowsLong, linux] = runInProject(
       {
