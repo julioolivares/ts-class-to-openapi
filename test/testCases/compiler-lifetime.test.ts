@@ -190,6 +190,121 @@ describe('Compiler lifetime', () => {
   })
 })
 
+describe('Compilers that are hard to start', () => {
+  const files = {
+    'tsconfig.json': '{ "compilerOptions": { "types": [] } }',
+    'user.ts': 'export class User { id: number }',
+  }
+  const transformerUrl = new URL('../../src/transformer.ts', import.meta.url)
+
+  /** What the scripts need to replace a part of Node.js. */
+  const SETUP = `
+    const { default: fs } = await import('node:fs')
+    const { default: childProcess } = await import('node:child_process')
+    const { default: threads } = await import('node:worker_threads')
+    const { default: nodeModule } = await import('node:module')
+    const { existsSync } = fs
+    const { spawn } = childProcess
+    class User {}
+    const describeUser = () => {
+      try { return Object.keys(transform(User).schema.properties) }
+      catch (error) { return error.message }
+    }
+    // As in a bundled application, where the client is not in its package
+    const hideCompiler = () => {
+      fs.existsSync = path =>
+        !/typescript-[^\\\\/]+[\\\\/]package\\.json$/.test(path) && existsSync(path)
+      nodeModule.syncBuiltinESMExports()
+    }`
+
+  test('should find the compiler if the client does not', () => {
+    const [properties] = runInProject(
+      files,
+      `${SETUP}
+       hideCompiler()
+       print(describeUser())`
+    )
+
+    assert.deepStrictEqual(properties, ['id'])
+  })
+
+  test('should say how to install the compiler if it is not there', () => {
+    const [message] = runInProject(
+      files,
+      `${SETUP}
+       hideCompiler()
+       nodeModule.createRequire = () => ({
+         resolve() { throw new Error('Cannot find module') }
+       })
+       print(describeUser())`
+    )
+
+    assert.match(message, /could not be started: @typescript\/typescript-/)
+    assert.match(message, /is not installed\. .* do not omit the optional ones/)
+  })
+
+  test('should fail if the compiler ends before it answers', () => {
+    const [atOnce, connected] = runInProject(
+      files,
+      `${SETUP}
+       // On Windows the client waits until somebody listens in a named pipe
+       const listen = \`const index = process.argv.indexOf('--pipe')
+         if (index === -1) process.exit()
+         require('net')
+           .createServer(() => process.exit())
+           .listen(process.argv[index + 1])\`
+       const { SchemaTransformer } = await import(${JSON.stringify(transformerUrl.href)})
+       for (const code of ['', listen]) {
+         childProcess.spawn = (path, args, options) =>
+           spawn(process.execPath, ['--eval', code, '--', ...args], options)
+         try {
+           new SchemaTransformer(undefined, {}, { startRetry: 0 })
+         } catch (error) {
+           print(error.message)
+         }
+         await new Promise(resolve => setTimeout(resolve, 50))
+       }`
+    )
+
+    assert.match(atOnce, /The TypeScript compiler could not be started/)
+    assert.match(connected, /it ended before answering any request/)
+  })
+
+  test('should try again after some time', () => {
+    const results = runInProject(
+      files,
+      `${SETUP}
+       const { SchemaTransformer } = await import(${JSON.stringify(transformerUrl.href)})
+       const start = () => {
+         try {
+           new SchemaTransformer(undefined, {}, { startRetry: 50 })
+           return 'started'
+         } catch { return 'failed' }
+       }
+       childProcess.spawn = (path, ...args) => spawn(path + '.missing', ...args)
+       print(start())
+       childProcess.spawn = spawn
+       print(start())
+       await new Promise(resolve => setTimeout(resolve, 200))
+       print(start())`
+    )
+
+    assert.deepStrictEqual(results, ['failed', 'failed', 'started'])
+  })
+
+  test('should work without threads to watch the compiler', () => {
+    const [properties] = runInProject(
+      files,
+      `${SETUP}
+       threads.Worker = class { constructor() { throw new Error('No threads') } }
+       nodeModule.syncBuiltinESMExports()
+       print(describeUser())`
+    )
+
+    assert.deepStrictEqual(properties, ['id'])
+  })
+})
+
 describe('Watchdog', () => {
   const block = (time: number): void => {
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, time)

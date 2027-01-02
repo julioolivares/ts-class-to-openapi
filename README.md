@@ -3,6 +3,7 @@
 [![npm version](https://img.shields.io/npm/v/ts-class-to-openapi?logo=npm&logoColor=white)](https://www.npmjs.com/package/ts-class-to-openapi)
 [![npm downloads](https://img.shields.io/npm/dm/ts-class-to-openapi?logo=npm&logoColor=white)](https://www.npmjs.com/package/ts-class-to-openapi)
 [![CI](https://img.shields.io/github/actions/workflow/status/julioolivares/ts-class-to-openapi/ci.yml?branch=main&label=CI&logo=githubactions&logoColor=white)](https://github.com/julioolivares/ts-class-to-openapi/actions/workflows/ci.yml)
+[![Test coverage: 100%](https://img.shields.io/badge/coverage-100%25-brightgreen)](https://github.com/julioolivares/ts-class-to-openapi/tree/main/test)
 [![Node.js](https://img.shields.io/node/v/ts-class-to-openapi?logo=nodedotjs&logoColor=white)](#requirements)
 [![OpenAPI 3.1](https://img.shields.io/badge/OpenAPI-3.1-6BA539?logo=openapiinitiative&logoColor=white)](https://spec.openapis.org/oas/v3.1.0)
 [![License](https://img.shields.io/npm/l/ts-class-to-openapi)](LICENSE)

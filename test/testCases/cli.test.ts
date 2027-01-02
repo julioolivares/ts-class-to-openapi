@@ -134,6 +134,19 @@ describe('Command line', () => {
     })
   })
 
+  test('should show the help and the version', () => {
+    withProject({}, root => {
+      const help = runCli(root, '--help')
+      const version = runCli(root, '-v')
+
+      assert.strictEqual(help.status, 0)
+      assert.match(help.stdout, /Usage\n {2}\$ ts-class-to-openapi/)
+      assert.strictEqual(version.status, 0)
+      assert.match(version.stdout, /^\d+\.\d+\.\d+\S*\n$/)
+      assert.deepStrictEqual(readdirSync(root), [])
+    })
+  })
+
   const failures: [string, string[], RegExp, Record<string, string>?][] = [
     ['an empty path', ['-p', 'src/other'], /No classes found in "src\/other"/],
     ['no classes', ['src/other'], /No classes found in "src\/other"/],
@@ -153,6 +166,22 @@ describe('Command line', () => {
       ['src'],
       /Two classes are named User: .*Rename one/,
       { 'src/other.ts': 'export class User { id: number }' },
+    ],
+    [
+      'only generic classes',
+      ['src/generic.ts'],
+      /Result skipped: [^]*There is nothing to generate/,
+      { 'src/generic.ts': 'export class Result<T> { data: T }' },
+    ],
+    [
+      'a reference with the name of another class',
+      ['src/tree'],
+      /Two different schemas are named Node\. Rename one/,
+      {
+        'src/tree/node.ts': 'export class Node { id: number; next?: Node }',
+        'src/tree/list.ts': `import { Node } from '../node'
+          export class List { first: Node }`,
+      },
     ],
   ]
   for (const [name, args, message, files] of failures) {
@@ -192,6 +221,8 @@ describe('File patterns', () => {
     ['src/**/*.ts', 'src/a/b/c.ts', true],
     ['src/**/*.{dto,entity}.ts', 'src/a/b.entity.ts', true],
     ['src/**/*.{dto,entity}.ts', 'src/a/b.service.ts', false],
+    ['src/?.ts', 'src/a.ts', true],
+    ['src/?.ts', 'src/ab.ts', false],
     ['src/[id]/a.ts', 'src/[id]/a.ts', true],
     ['src/a.ts', 'src/abts', false],
     [join(cwd, 'src'), 'src/a.ts', true],

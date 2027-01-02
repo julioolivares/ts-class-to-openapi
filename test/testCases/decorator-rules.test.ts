@@ -91,6 +91,92 @@ describe('Arguments of the decorators', () => {
   })
 })
 
+describe('Decorators without a value', () => {
+  test('should add nothing, and only warn if there was one to read', () => {
+    const { properties, warnings } = transformSample(`
+      export class Sample {
+        @IsIn() oneOf: string
+        @IsIn([]) noValues: string
+        @IsNotIn() forbidden: string
+        @IsNotIn([]) nothingForbidden: string
+        @IsEnum() listed: string
+        @Matches() pattern: string
+        @Matches('^a', 5) flags: string
+        @MinLength() size: string
+        @Length() range: string
+      }`)
+
+    for (const schema of Object.values(properties)) {
+      assert.deepStrictEqual(schema, { type: 'string' })
+    }
+    assert.strictEqual(warnings.length, 1)
+    assert.match(warnings[0]!, /Sample\.flags: @Matches\(\) has flags/)
+  })
+
+  test('should read the ones of objects, lists and namespaces', () => {
+    const { properties, warnings } = transformSample(`
+      const validators = { Max }
+      const SIZES = ['s', 'm']
+      const FROZEN = Object.freeze({ max: 7, 'text key': 3, 5: 9 })
+      const max = 12
+      const SHORTHAND = { max }
+      const first = second
+      const second = first
+      export class Sample {
+        @IsIn(['xs', ...SIZES]) size: string
+        @Max(FROZEN.max) frozen: number
+        @Max(FROZEN['text key']) text: number
+        @Max(FROZEN[5]) index: number
+        @Max(SHORTHAND.max) shorthand: number
+        @validators.Max(5) namespace: number
+        @(validators['Max'](5)) unknown: number
+        @Max(first) endless: number
+        @Max('10' - 3) mixed: number
+      }`)
+    const number = { type: 'number', format: 'integer' }
+
+    assert.deepStrictEqual(properties, {
+      size: { type: 'string', enum: ['xs', 's', 'm'] },
+      frozen: { ...number, maximum: 7 },
+      text: { ...number, maximum: 3 },
+      index: { ...number, maximum: 9 },
+      shorthand: { ...number, maximum: 12 },
+      namespace: { ...number, maximum: 5 },
+      unknown: number,
+      endless: number,
+      mixed: number,
+    })
+    assert.deepStrictEqual(
+      warnings.map(warning => /Sample\.\w+/.exec(warning)?.[0]),
+      ['Sample.endless', 'Sample.mixed']
+    )
+  })
+
+  test('should warn about a parent that has no name', () => {
+    const [schema, warnings] = runInProject(
+      {
+        'tsconfig.json':
+          '{ "compilerOptions": { "types": [], "experimentalDecorators": true } }',
+        'parent.ts': `${DECORATORS}
+          export default class { @Min(Number('1')) id: number }`,
+        'sample.ts': `import Parent from './parent'
+          export class Sample extends Parent { parent: Parent }`,
+      },
+      `const warnings = []
+       console.warn = text => warnings.push(text)
+       print(transform(class Sample {}).schema)
+       print(warnings)`
+    )
+
+    assert.deepStrictEqual(schema.properties, {
+      id: { type: 'number', format: 'integer' },
+      parent: { type: 'object' },
+    })
+    assert.strictEqual(warnings.length, 1)
+    assert.match(warnings[0], /default\.id: @Min\(\)/)
+  })
+})
+
 describe('Decorators of a nullable property', () => {
   test('should not remove null', () => {
     const nullable = { type: ['string', 'null'] }

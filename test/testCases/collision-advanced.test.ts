@@ -50,4 +50,15 @@ describe('Advanced Class Collision Handling', () => {
       'Should identify number array'
     )
   })
+
+  it('should answer for something that is not a class', () => {
+    // TypeScript does not allow it, but JavaScript does
+    for (const value of [() => {}, {}]) {
+      Object.defineProperty(value, 'name', { value: 'ThrowingClass' })
+      const { name, schema } = transform(value as typeof ClassA)
+
+      assert.strictEqual(name, 'ThrowingClass')
+      assert.ok(Object.keys(schema.properties).length > 0)
+    }
+  })
 })

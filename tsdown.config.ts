@@ -26,6 +26,9 @@ export default defineConfig({
     },
   },
   dts: true,
+  // The documentation is in the types, and the licenses have to stay
+  outputOptions: { comments: { legal: true, annotation: true, jsdoc: false } },
+  inputOptions: { experimental: { attachDebugInfo: 'none' } },
   // Without this, the public types would keep importing the TypeScript client,
   // whose types nobody needs to use this library
   treeshake: {

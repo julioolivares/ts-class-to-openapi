@@ -418,6 +418,104 @@ describe('Binary types', () => {
   })
 })
 
+describe('Types that few classes have', () => {
+  /** In a project of their own, because TypeScript does not accept them all. */
+  const describeTypes = (code: string): Record<string, object> =>
+    runInProject(
+      {
+        'tsconfig.json':
+          '{ "compilerOptions": { "strict": true, "types": [], "target": "esnext" } }',
+        'sample.ts': `${code}
+          export class User { id: number; name: string }`,
+      },
+      'print(transform(class Sample {}).schema.properties)'
+    )[0]
+
+  test('should describe bigint', () => {
+    const BIGINT = { type: 'integer', format: 'int64' }
+
+    assert.deepStrictEqual(
+      describeTypes(`export class Sample {
+        id: bigint
+        boxed: BigInt
+        literal: 10n
+        inferred = 10n
+        nullable: bigint | null
+        list: bigint[]
+        items = [10n]
+      }`),
+      {
+        id: BIGINT,
+        boxed: BIGINT,
+        literal: BIGINT,
+        inferred: BIGINT,
+        nullable: { ...BIGINT, type: ['integer', 'null'] },
+        list: arrayOf({ type: 'integer' }),
+        items: arrayOf({ type: 'integer' }),
+      }
+    )
+  })
+
+  test('should describe the ones that TypeScript works out', () => {
+    assert.deepStrictEqual(
+      describeTypes(`
+        enum Color { Red = 'red', Blue = 'blue' }
+        const LIST = ['a']
+        export class Sample {
+          member: User['name']
+          key: keyof User
+          value: typeof LIST
+          template: \`user-\${string}\`
+          unique: unique symbol
+          enumerated: (Color)
+          negative: -5
+          no: false
+          nothing: null
+        }`),
+      {
+        member: STRING,
+        key: { type: 'string', enum: ['id', 'name'] },
+        value: arrayOf(STRING),
+        template: STRING,
+        unique: STRING,
+        enumerated: { type: 'string', enum: ['red', 'blue'] },
+        negative: { type: 'number', enum: [-5] },
+        no: { type: 'boolean', enum: [false] },
+        nothing: { type: 'null' },
+      }
+    )
+  })
+
+  test('should accept anything if there is nothing to say', () => {
+    const { anything, list, ...others } = describeTypes(`
+      export class Sample {
+        anything: object
+        list: Array
+        call: () => void
+        missing: Missing
+        impossible: never
+        empty: {}
+        none: undefined
+      }`)
+
+    const ANY = { type: 'object', additionalProperties: true }
+    assert.deepStrictEqual([anything, list], [ANY, ANY])
+    for (const schema of Object.values(others)) {
+      assert.deepStrictEqual(schema, GENERIC)
+    }
+  })
+
+  test('should end a class that grows with an alias', () => {
+    const { one, two } = describeTypes(`
+      type Box<T> = { value: T }
+      class Grow<T> { value: T; next: Grow<Box<T>> | null }
+      export class Sample { one: Grow<string>; two: Grow<Box<User>> }`) as any
+
+    assert.deepStrictEqual(one.properties.value, STRING)
+    assert.deepStrictEqual(two.properties.value.properties.value, USER)
+  })
+})
+
 describe('Members of an enum', () => {
   test('should have their value, whatever their name is', () => {
     assert.deepStrictEqual(schemaOf(EnumMembers).properties, {
