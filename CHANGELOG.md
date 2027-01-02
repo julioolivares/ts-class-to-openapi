@@ -1,3 +1,30 @@
+## [2.2.0](https://github.com/julioolivares/ts-class-to-openapi/compare/v2.1.0...v2.2.0) (2027-01-02)
+
+### Features
+
+* **cli:** generate the schemas as JSON files from the command line ([e1a9bc1](https://github.com/julioolivares/ts-class-to-openapi/commit/e1a9bc1eeba4a838239720eed37f76a04b221c34))
+
+### Code Refactoring
+
+* remove the code that could never run ([9670428](https://github.com/julioolivares/ts-class-to-openapi/commit/96704284c4fbfba7d4ba761e4fa0014e6832a605))
+
+### Documentation
+
+* add the guide to publish a release ([4fbf379](https://github.com/julioolivares/ts-class-to-openapi/commit/4fbf3796d01a7dba48e9c2148a22f3ad98a48b0c))
+* **README:** document the command line and reorganize the guides ([49c4118](https://github.com/julioolivares/ts-class-to-openapi/commit/49c41187900d2de4e65c1fdc4b245777e6d982ac))
+
+### Tests
+
+* **cli:** cover the command line, the file patterns and sourceOptions ([4017038](https://github.com/julioolivares/ts-class-to-openapi/commit/4017038adb176024360aee88e28c01e3dfadaaba))
+* cover the branches of every module above 95% ([e7a5a3f](https://github.com/julioolivares/ts-class-to-openapi/commit/e7a5a3fbffbd54c3271811cfff4ba50e85c5db95))
+
+### Build System
+
+* measure the coverage on the built code and remove its comments ([3bbdaab](https://github.com/julioolivares/ts-class-to-openapi/commit/3bbdaab61d0000a65e7e85259510e6afbc13b61e))
+* optimize test concurrency and adjust coverage thresholds ([de25e79](https://github.com/julioolivares/ts-class-to-openapi/commit/de25e796f7431aebc56e5eef0c0b3e38f26901b3))
+* require 95% of the branches and functions in the coverage ([41ec73c](https://github.com/julioolivares/ts-class-to-openapi/commit/41ec73c5662a4228c953d31f7b4c60b5f6d02435))
+* write the changelog when the version is created and check the releases ([a02db63](https://github.com/julioolivares/ts-class-to-openapi/commit/a02db63e9ff86e66c231b820cf36f1f7e51a500e))
+
 ## [2.1.0](https://github.com/julioolivares/ts-class-to-openapi/compare/v2.0.0...v2.1.0) (2026-12-28)
 
 The schemas are more exact, so some are different from the ones of 2.0.0. If you save them or generate code from them, review the changes when you update.
