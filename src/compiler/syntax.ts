@@ -112,12 +112,12 @@ export type {
  * Text of a JSDoc comment. The function of TypeScript 7 with the same name
  * turns `{@link User#email}` into `{@link User.email}`.
  */
-function getTextOfJSDocComment(comment: JSDoc['comment']): string | undefined {
-  if (!comment || typeof comment === 'string') return comment
+function getTextOfJSDocComment(comment: JSDoc['comment']): string {
   return comment
     .map(part => {
-      const text = getText([part] as unknown as NodeArray<typeof part>) ?? ''
-      const name = 'name' in part ? part.name?.getText() : undefined
+      const text = getText([part] as unknown as NodeArray<typeof part>)!
+      // Only the links have one, and it may be missing: `{@link}`
+      const name = (part as { name?: Node }).name?.getText()
       return name?.includes('#')
         ? text.replace(name.replaceAll('#', '.'), () => name)
         : text
@@ -129,7 +129,7 @@ function getTextOfJSDocComment(comment: JSDoc['comment']): string | undefined {
 function getJsDocText(node: Node): string | undefined {
   const texts = getJSDocCommentsAndTags(node)
     .filter(isJSDoc)
-    .map(({ comment }) => getTextOfJSDocComment(comment)?.trim())
+    .map(({ comment }) => getTextOfJSDocComment(comment).trim())
     .filter(text => !!text)
   return texts.length > 0 ? texts.join('\n') : undefined
 }

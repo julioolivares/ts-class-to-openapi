@@ -31,6 +31,21 @@ describe('Classes that extend the result of a call', () => {
     })
   })
 
+  test('should find a parent that is a property of an object', () => {
+    const [schema] = runInProject(
+      {
+        'tsconfig.json': '{ "compilerOptions": { "types": [] } }',
+        'base.ts': 'export class Base { id: number }',
+        'models.ts': `import { Base } from './base'
+          declare const parents: { Base: typeof Base }
+          export class Child extends parents.Base { name: string }`,
+      },
+      'print(transform(class Child {}).schema)'
+    )
+
+    assert.deepStrictEqual(Object.keys(schema.properties), ['id', 'name'])
+  })
+
   test('should do the same if a constant has the result', () => {
     const [local, imported, external] = runInProject(
       {

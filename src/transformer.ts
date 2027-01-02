@@ -130,10 +130,7 @@ class SchemaTransformer {
   /** The schema of a class, or any object with a warning if nobody declares it. */
   public transform(
     cls: Function,
-    sourceOptions?: {
-      packageName: string
-      filePath?: string
-    },
+    sourceOptions?: { filePath?: string },
     direction?: Direction,
     typeArguments?: readonly Function[]
   ): TransformResult {

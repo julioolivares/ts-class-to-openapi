@@ -22,7 +22,7 @@ class SchemaReferences {
     private readonly keys: InstanceKeys,
     private readonly names: InstanceNames
   ) {
-    const name = main.declaration.name?.text ?? ''
+    const name = main.declaration.name!.text
     this.byName.set(name, { name, classes: [main] })
   }
 

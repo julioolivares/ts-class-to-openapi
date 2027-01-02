@@ -418,6 +418,190 @@ describe('Binary types', () => {
   })
 })
 
+describe('Types that few classes have', () => {
+  /** In a project of their own, because TypeScript does not accept them all. */
+  const describeTypes = (code: string): Record<string, object> =>
+    runInProject(
+      {
+        'tsconfig.json':
+          '{ "compilerOptions": { "strict": true, "types": [], "target": "esnext" } }',
+        'sample.ts': `${code}
+          export class User { id: number; name: string }`,
+      },
+      'print(transform(class Sample {}).schema.properties)'
+    )[0]
+
+  test('should describe bigint', () => {
+    const BIGINT = { type: 'integer', format: 'int64' }
+
+    assert.deepStrictEqual(
+      describeTypes(`export class Sample {
+        id: bigint
+        boxed: BigInt
+        literal: 10n
+        inferred = 10n
+        nullable: bigint | null
+        list: bigint[]
+        items = [10n]
+      }`),
+      {
+        id: BIGINT,
+        boxed: BIGINT,
+        literal: BIGINT,
+        inferred: BIGINT,
+        nullable: { ...BIGINT, type: ['integer', 'null'] },
+        list: arrayOf({ type: 'integer' }),
+        items: arrayOf({ type: 'integer' }),
+      }
+    )
+  })
+
+  test('should describe the ones that TypeScript works out', () => {
+    assert.deepStrictEqual(
+      describeTypes(`
+        enum Color { Red = 'red', Blue = 'blue' }
+        const LIST = ['a']
+        export class Sample {
+          member: User['name']
+          key: keyof User
+          value: typeof LIST
+          template: \`user-\${string}\`
+          unique: unique symbol
+          enumerated: (Color)
+          negative: -5
+          no: false
+          nothing: null
+        }`),
+      {
+        member: STRING,
+        key: { type: 'string', enum: ['id', 'name'] },
+        value: arrayOf(STRING),
+        template: STRING,
+        unique: STRING,
+        enumerated: { type: 'string', enum: ['red', 'blue'] },
+        negative: { type: 'number', enum: [-5] },
+        no: { type: 'boolean', enum: [false] },
+        nothing: { type: 'null' },
+      }
+    )
+  })
+
+  test('should accept anything if there is nothing to say', () => {
+    const { anything, list, ...others } = describeTypes(`
+      export class Sample {
+        anything: object
+        list: Array
+        call: () => void
+        missing: Missing
+        impossible: never
+        empty: {}
+        none: undefined
+      }`)
+
+    const ANY = { type: 'object', additionalProperties: true }
+    assert.deepStrictEqual([anything, list], [ANY, ANY])
+    for (const schema of Object.values(others)) {
+      assert.deepStrictEqual(schema, GENERIC)
+    }
+  })
+
+  test('should describe the classes of a namespace', () => {
+    const { one, several, tree } = describeTypes(`
+      import * as models from './sample'
+      class Tree<T> { value: T; children: Tree<T>[] }
+      export class Sample {
+        one: models.User
+        several: models.User[]
+        tree: Tree<models.User>
+      }`)
+
+    assert.deepStrictEqual(one, USER)
+    assert.deepStrictEqual(several, arrayOf(USER))
+    assert.deepStrictEqual(tree, { $ref: '#/components/schemas/TreeOfUser' })
+  })
+
+  test('should only expand the aliases that the project defines', () => {
+    const { lists, ...others } = describeTypes(`
+      type Dated<T> = Partial<T> & { at: Date }
+      type Both<T> = Partial<T> & Promise<T>
+      type Texts<T> = Promise<(T | string)[]>
+      export class Sample {
+        lists: Both<User>[]
+        dated: Dated<User> | null
+        texts: Texts<User>
+        missing: Missing<User>
+      }`) as Record<string, any>
+
+    assert.deepStrictEqual(lists, arrayOf(USER))
+    for (const { properties, additionalProperties } of Object.values(others)) {
+      assert.deepStrictEqual([properties, additionalProperties], [{}, true])
+    }
+  })
+
+  test('should not have the names that are a symbol', () => {
+    const { named } = describeTypes(`
+      interface Named { [Symbol.toStringTag]: string; id: number; run(): void }
+      export class Sample { named: Named }`)
+
+    assert.deepStrictEqual(named, objectWith({ id: NUMBER }, ['id']))
+  })
+
+  test('should accept any text next to the known ones', () => {
+    const { size, spread, all } = describeTypes(`
+      type Pair = [number, boolean]
+      export class Sample {
+        size: 'small' | (string & {})
+        spread: [string, ...Pair]
+        all: any | string | null
+      }`) as any
+
+    assert.strictEqual(size.type, 'string')
+    assert.strictEqual(spread.prefixItems.length, 3)
+    assert.deepStrictEqual(all, {
+      type: ['object', 'null'],
+      additionalProperties: true,
+    })
+  })
+
+  test('should refer to a circular class of nothing', () => {
+    const { tree, empty } = describeTypes(`
+      class Tree<T> { value: T; children: Tree<T>[] }
+      export class Sample { tree: Tree<null>; empty: Tree<null | undefined> }`)
+
+    const PREFIX = '#/components/schemas'
+    assert.deepStrictEqual(tree, { $ref: `${PREFIX}/TreeOfNull` })
+    assert.deepStrictEqual(empty, { $ref: `${PREFIX}/TreeOfNullOrUndefined` })
+  })
+
+  test('should have the text of its comment', () => {
+    const properties = describeTypes(`
+      export class Sample {
+        /** @deprecated */ tagged: string
+        /** */ blank: string
+        /** See {@link User#name} or {@link https://a.b the page} */ linked: string
+        /** Nothing in {@link} */ empty: string
+      }`) as Record<string, any>
+
+    assert.deepStrictEqual(properties.tagged, STRING)
+    assert.deepStrictEqual(properties.blank, STRING)
+    assert.strictEqual(
+      properties.linked.description,
+      'See {@link User#name} or {@link https://a.b the page}'
+    )
+    assert.match(properties.empty.description, /^Nothing in \{@link/)
+  })
+
+  test('should end a class that grows with an alias', () => {
+    const { one, two } = describeTypes(`
+      type Box<T> = { value: T }
+      class Grow<T> { value: T; next: Grow<Box<T>> | null }
+      export class Sample { one: Grow<string>; two: Grow<Box<User>> }`) as any
+
+    assert.deepStrictEqual(one.properties.value, STRING)
+    assert.deepStrictEqual(two.properties.value.properties.value, USER)
+  })
+})
+
 describe('Members of an enum', () => {
   test('should have their value, whatever their name is', () => {
     assert.deepStrictEqual(schemaOf(EnumMembers).properties, {

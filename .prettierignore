@@ -9,3 +9,6 @@ pnpm-lock.yaml
 yarn.lock
 .git/
 .DS_Store
+
+# conventional-changelog writes it with its own format
+CHANGELOG.md

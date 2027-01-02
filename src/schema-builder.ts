@@ -155,6 +155,13 @@ class SchemaBuilder {
     return findClass(this.sources, cls, filePath)
   }
 
+  /** Every class with a name that the chosen files declare. */
+  findClassesIn(
+    isIncluded: (fileName: string) => boolean
+  ): ts.ClassDeclaration[] {
+    return this.sources.findClassesIn(isIncluded)
+  }
+
   /**
    * What the type parameters of a class given to `transform` mean, according to
    * the calls in the sources.

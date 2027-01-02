@@ -1,5 +1,6 @@
 import { test, describe } from 'node:test'
 import assert from 'node:assert'
+import { resolve } from 'node:path'
 import { runInProject } from '../helpers.js'
 
 const TRANSFORM_USER = 'class User {}; print(transform(User).schema)'
@@ -85,7 +86,49 @@ describe('Projects with moduleResolution "node"', () => {
   })
 })
 
+describe('Projects with absolute paths', () => {
+  test('should not put baseUrl before them', () => {
+    const entities = resolve(import.meta.dirname, '../entities')
+    const [schema] = runInProject(
+      {
+        'tsconfig.json': JSON.stringify({
+          compilerOptions: {
+            baseUrl: './src',
+            paths: { '@entities/*': [`${entities}/*`] },
+            types: [],
+          },
+        }),
+        'src/user.ts': `import { PureUser } from '@entities/pure-classes'
+          export class User { friend: PureUser }`,
+      },
+      TRANSFORM_USER
+    )
+
+    assert.ok(Object.keys(schema.properties.friend.properties).length > 0)
+  })
+})
+
 describe('Finding classes in the source files', () => {
+  test('should ask the compiler about the files that it cannot read', () => {
+    const [schema] = runInProject(
+      {
+        'tsconfig.json': JSON.stringify({ compilerOptions: { types: [] } }),
+        'user.ts': 'export class User { id: number }',
+      },
+      `const { default: fs } = await import('node:fs')
+       const { syncBuiltinESMExports } = await import('node:module')
+       const { readFileSync } = fs
+       fs.readFileSync = (path, ...options) => {
+         if (String(path).endsWith('user.ts')) throw new Error('EACCES')
+         return readFileSync(path, ...options)
+       }
+       syncBuiltinESMExports()
+       ${TRANSFORM_USER}`
+    )
+
+    assert.deepStrictEqual(Object.keys(schema.properties), ['id'])
+  })
+
   test('should not choose a file by the folders above the project', () => {
     // The name of the temporary folder of the project starts with 'ts-class-'
     const [byFolder, byFullPath] = runInProject(

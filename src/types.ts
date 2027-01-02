@@ -124,8 +124,8 @@ interface TransformerOptions {
     | {
         /** Whether the class is from an external module */
         isExternal: false
-        /** The package name (optional when isExternal is false) */
-        packageName: never
+        /** Only for the classes of an external module */
+        packageName?: never
         /** The file path of the class being transformed */
         filePath?: string
       }
